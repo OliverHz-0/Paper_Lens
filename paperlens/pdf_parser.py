@@ -49,10 +49,71 @@ SECTION_PATTERNS = [
     ("references", re.compile(r"^(?:■\s*)?(?:REFERENCES?|BIBLIOGRAPHY)\b", re.I)),
 ]
 
-CAPTION_RE = re.compile(r"^(Figure|Fig\.|Table|Scheme)\s+(\d+[A-Za-z]?)\s*[.:]\s*", re.I)
+CAPTION_RE = re.compile(
+    r"^(?:(Extended\s+Data|Supplementary)\s+)?"
+    r"(Figure|Fig\.?|Table|Scheme|Chart|图|表)\s*"
+    r"(S?\d+)\s*"
+    r"([.:|│¦—–\-]|(?=\s+[A-Z\u4e00-\u9fff]))\s*",
+    re.I,
+)
+_PROSE_AFTER_FIG_RE = re.compile(
+    r"^(?:shows?|illustrates?|presents?|demonstrates?|compares?|summarizes?|depicts?|indicates?|lists?|reports?|reveals?|confirms?|provides?|highlights?|is|are|was|were|can|also|further|however|moreover|furthermore)\b",
+    re.I,
+)
 URL_RE = re.compile(r"https?://[^\s\)\],;\"'<>]+", re.I)
 GITHUB_RE = re.compile(r"https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", re.I)
 DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)\b")
+
+
+def _match_caption(text: str) -> dict[str, str] | None:
+    """Match a genuine Figure/Table/Scheme caption across ACS, Nature (|), Cell, Science, IEEE, arXiv & CN layouts."""
+    s = (text or "").strip()
+    m = CAPTION_RE.match(s)
+    if not m:
+        return None
+    qual = (m.group(1) or "").strip()
+    raw_kind = m.group(2).strip()
+    num = m.group(3).strip()
+    sep = (m.group(4) or "").strip()
+    rest = s[m.end() :].strip()
+
+    # Reject empty captions or prose sentences referencing a figure without caption separator
+    if len(rest) < 6:
+        return None
+    if not sep and _PROSE_AFTER_FIG_RE.match(rest):
+        return None
+    # Reject body prose like "Fig. 2. However, ..." or "Figure 1. As shown above..."
+    if sep == "." and re.match(r"^(?:However|Moreover|Furthermore|In\s+addition|As\s+shown|Notably)\b", rest, re.I):
+        return None
+
+    low = raw_kind.lower()
+    is_table = ("table" in low) or (low == "表")
+    is_ext = "extended" in qual.lower()
+    is_supp = ("supplementary" in qual.lower()) or num.upper().startswith("S")
+
+    if is_table:
+        prefix = "table-s" if (is_supp and not num.upper().startswith("S")) else "table"
+        label_base = "Table"
+    elif is_ext:
+        prefix = "ext-fig"
+        label_base = "Extended Data Fig."
+    elif is_supp and not num.upper().startswith("S"):
+        prefix = "fig-s"
+        label_base = "Supplementary Fig."
+    elif "scheme" in low:
+        prefix = "scheme"
+        label_base = "Scheme"
+    else:
+        prefix = "fig"
+        label_base = "Figure"
+
+    fig_id = f"{prefix}-{num.lower()}"
+    return {
+        "id": fig_id,
+        "kind": "table" if is_table else "figure",
+        "label": f"{label_base} {num}",
+        "num": num,
+    }
 
 
 @dataclass
@@ -272,72 +333,288 @@ def _extract_citation_numbers(text: str, max_ref: int = 120) -> list[int]:
     return sorted(found)
 
 
+_POST_REF_STOP_RE = re.compile(
+    r"^(?:Acknowledgements?|Acknowledgments?|Author\s+contributions?|Competing\s+interests?|"
+    r"Additional\s+information|Peer\s+review\s+information|Reprints\s+and\s+permissions|"
+    r"Publisher['’]s\s+note|Extended\s+Data|Supplementary\s+information|Reporting\s+summary|"
+    r"Funding|Ethics\s+declarations?)\s*$",
+    re.I,
+)
+_REF_NOISE_BLOCK_RE = re.compile(
+    r"^(?:©\s*The\s+Author|This\s+is\s+an\s+Open\s+Access|Open\s+Access\s+This\s+article|"
+    r"Downloaded\s+from\b|Original\s+Article\b|Briefings\s+in\s+Bioinformatics|"
+    r"Bioinformatics\s+Advances|Nature\s+Communications|npj\s+)",
+    re.I,
+)
+
+
+def _clean_ref_lines(lines: list[str]) -> str:
+    """Join wrapped reference lines cleanly, fixing ligatures, soft hyphens and line-broken DOIs/URLs."""
+    lig_map = str.maketrans({"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl"})
+    out = ""
+    for raw_ln in lines:
+        ln = raw_ln.translate(lig_map).replace("\xad", "-").strip()
+        if not ln:
+            continue
+        if not out:
+            out = ln
+            continue
+        # Rejoin broken URL / DOI across lines (e.g. `https://doi.` + `org/10...` or `10.1016/j.compbiomed.` + `2021.104778`)
+        if re.search(r"(?:https?://\S*|10\.\d{4,9}/\S+)$", out) and (
+            out.endswith(("/", ".", "-", "_")) or ln.startswith(("org/", "com/", "edu/", "gov/", "net/", "doi.org/"))
+        ):
+            out = out + ln
+        elif out.endswith("-") and not out.endswith(" -") and re.match(r"^[a-z]", ln):
+            out = out[:-1] + ln
+        else:
+            out = out + " " + ln
+    # Clean stray space inside `https:// doi.org/` or `doi. org/`
+    out = re.sub(r"https?://\s+doi\.\s*org/", "https://doi.org/", out)
+    out = re.sub(r"https?://doi\.\s+org/", "https://doi.org/", out)
+    out = re.sub(r"\s+", " ", out).strip()
+    return out
+
+
+def _parse_single_reference(num: int, raw_text: str) -> dict[str, Any]:
+    """Parse structured authors, title, year, and DOI from a single reference entry string."""
+    raw = re.sub(r"\s+", " ", raw_text).strip()
+
+    # Prefer publication year format: `(2024)` or `2024;` or `, 2024,` — else last 4-digit year in citation
+    year = None
+    for ypat in (
+        r"\((19\d{2}|20\d{2})\)",
+        r"\b(19\d{2}|20\d{2})\s*[;,]",
+        r"\b(19\d{2}|20\d{2})\b",
+    ):
+        ym = re.findall(ypat, raw)
+        if ym:
+            year = int(ym[-1])
+            break
+
+    first_entry = re.split(r"\s+\(b\)\s+", raw)[0]
+    first_entry_clean = re.sub(r"^\(a\)\s*", "", first_entry).strip()
+
+    authors = ""
+    title = ""
+
+    # 1. Explicit `et al.` boundary (Nature, Oxford, Springer, Cell)
+    m_etal = re.search(r"\bet\s+al\.\s+", first_entry_clean[:220])
+    if m_etal:
+        authors = first_entry_clean[: m_etal.end()].strip()
+        rest = first_entry_clean[m_etal.end() :].strip()
+        # Title ends at first period/question mark followed by space + journal/year
+        t_parts = re.split(r"(?<=[.?])\s+(?=[A-Z0-9])", rest, maxsplit=1)
+        title = t_parts[0].rstrip(".").strip() if t_parts else rest[:180]
+    else:
+        # 2. Find end of author list: last `. ` where the preceding token is an author initial/surname
+        #    and the following segment starts a multi-word title (not another author like `Hiss, J.` or `& Jiang, H.`)
+        author_end_re = re.compile(
+            r"(?:(?:[A-Z]\.|[A-Z][a-z\-]+,\s*[A-Z]\.(?:\s*[A-Z]\.)?|[A-Z][a-z\-]+\s+[A-Z]{1,3}\.)\s+)"
+            r"(?!(?:[A-Z]\.|&|and\b|[A-Z][a-z\-]+,\s*[A-Z]\.|[A-Z][a-z\-]+\s+[A-Z]{1,3}[.,]))"
+        )
+        # Walk sentence-like breaks after at least 12 chars of author names
+        cand_pos = None
+        for m in re.finditer(r"\.\s+", first_entry_clean):
+            pos = m.end()
+            if pos < 8 or pos > 260:
+                continue
+            tail = first_entry_clean[pos:]
+            # Skip if next token looks like another initial (`J.`, `A.`) or `et al.` or `Surname, I.`
+            if re.match(r"^(?:[A-Z]\.|et\s+al\.|&\s|[A-Z][a-z\-]+,\s*[A-Z]\.|[A-Z][a-z\-]+\s+[A-Z]{1,3}[,.])", tail):
+                continue
+            # Good title start: uppercase/digit/quote followed by a real word
+            if re.match(r"^[A-Z0-9“\"'(][A-Za-z0-9\-:]+", tail):
+                cand_pos = pos
+                break
+        if cand_pos:
+            authors = first_entry_clean[:cand_pos].strip()
+            rest = first_entry_clean[cand_pos:].strip()
+            t_parts = re.split(r"(?<=[.?])\s+(?=[A-Z0-9])", rest, maxsplit=1)
+            title = t_parts[0].rstrip(".").strip() if t_parts else rest[:180]
+        else:
+            parts = re.split(r"\.\s+", first_entry_clean)
+            authors = parts[0].strip() if parts else ""
+            title = parts[1].strip() if len(parts) >= 2 else first_entry_clean[:140]
+
+    doi_m = DOI_RE.search(raw)
+    return {
+        "number": num,
+        "raw": raw,
+        "authors": authors[:200],
+        "title": title[:260],
+        "year": year,
+        "doi": doi_m.group(1).rstrip(".,;)") if doi_m else None,
+    }
+
+
 def _extract_references(ref_text: str) -> list[dict[str, Any]]:
-    """Parse numbered references `(1) ... (2) ...` or `[1] ...` or `1. ...`."""
+    """Fallback flat-text parser for numbered references `(1) ...` / `[1] ...` / `1. ...`."""
     cleaned = re.sub(r"\s+", " ", ref_text).strip()
     if not cleaned:
         return []
 
-    # Try ACS style: (1) ... (2) ...
     matches = list(re.finditer(r"(?:^|\s)\((\d{1,3})\)\s+", cleaned))
     if len(matches) < 3:
         matches = list(re.finditer(r"(?:^|\s)\[(\d{1,3})\]\s+", cleaned))
     if len(matches) < 3:
-        matches = list(re.finditer(r"(?:^|\s)(\d{1,3})\.\s+(?=[A-Z])", cleaned))
+        matches = list(re.finditer(r"(?:^|[\s.])(\d{1,3})\.\s+(?=[A-Z])", cleaned))
 
     refs: list[dict[str, Any]] = []
     seen: set[int] = set()
     for idx, m in enumerate(matches):
         num = int(m.group(1))
-        if num in seen or num > 300:
+        if num in seen or num < 1 or num > 400:
             continue
-        # Keep monotonic-ish sequence
         if refs and num > refs[-1]["number"] + 15:
             continue
         seen.add(num)
         start = m.end()
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(cleaned)
         raw = cleaned[start:end].strip()
-
-        # Extract year
-        year_m = re.search(r"\b(19\d{2}|20\d{2})\b", raw)
-        year = int(year_m.group(1)) if year_m else None
-
-        # Try heuristic title extraction (sentence after authors ending in period before journal/year)
-        title = ""
-        # Strip leading "(a) " if sub-entry
-        first_entry = re.split(r"\s+\(b\)\s+", raw)[0]
-        first_entry_clean = re.sub(r"^\(a\)\s*", "", first_entry).strip()
-        # Usually authors have semicolons or initials, followed by Title. Journal Year
-        parts = re.split(r"\.\s+", first_entry_clean)
-        if len(parts) >= 2:
-            # Find the longest non-author segment before year
-            candidates = [
-                p.strip()
-                for p in parts[1:]
-                if len(p.strip()) > 20 and not re.match(r"^(19|20)\d{2}", p.strip())
-            ]
-            if candidates:
-                title = candidates[0]
-            else:
-                title = parts[1].strip()
-        if not title:
-            title = first_entry_clean[:120]
-
-        authors = parts[0].strip() if parts else ""
-        doi_m = DOI_RE.search(raw)
-
-        refs.append(
-            {
-                "number": num,
-                "raw": raw,
-                "authors": authors[:200],
-                "title": title[:260],
-                "year": year,
-                "doi": doi_m.group(1).rstrip(".,;)") if doi_m else None,
-            }
-        )
+        if len(raw) >= 12:
+            refs.append(_parse_single_reference(num, raw))
     return refs
+
+
+def _extract_references_from_lines(ref_lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Geometry-first reference parser supporting ALL academic PDF layouts:
+    1. Nature/Springer/npj split number column (`1.` at left x0, body at indented x0 on same y0)
+    2. ACS `(1)`, IEEE `[1]`, Oxford/PLOS `1.` inline numbered lists (even when DOI touches next number)
+    3. APA / Oxford Bioinformatics Advances / Cell unnumbered hanging-indent lists (`x0` flush-left vs indented)
+    4. Vertical-gap separated unnumbered entries & flat-text fallback
+    """
+    if not ref_lines:
+        return []
+
+    # 1. Group lines by (page, col) in reading order and recombine same-baseline split lines (fixes Nature split # column!)
+    col_groups: list[tuple[tuple[int, int], list[dict[str, Any]]]] = []
+    group_map: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    for ln in ref_lines:
+        key = (ln["page"], ln["col"])
+        if key not in group_map:
+            group_map[key] = []
+            col_groups.append((key, group_map[key]))
+        group_map[key].append(ln)
+
+    visual_lines: list[dict[str, Any]] = []
+    for key, lines in col_groups:
+        # Sort by vertical baseline then horizontal x0
+        lines_sorted = sorted(lines, key=lambda l: (round(l["y0"], 1), l["x0"]))
+        merged_col: list[dict[str, Any]] = []
+        for ln in lines_sorted:
+            txt = (ln["text"] or "").strip()
+            if not txt:
+                continue
+            if (
+                merged_col
+                and abs(ln["y0"] - merged_col[-1]["y0"]) <= 4.2
+                and ln["x0"] >= merged_col[-1]["x0"] - 2.0
+            ):
+                prev = merged_col[-1]
+                prev["text"] = f"{prev['text']} {txt}"
+                prev["x0"] = min(prev["x0"], ln["x0"])
+                prev["x1"] = max(prev["x1"], ln["x1"])
+                prev["y0"] = min(prev["y0"], ln["y0"])
+                prev["y1"] = max(prev["y1"], ln["y1"])
+            else:
+                merged_col.append(
+                    {
+                        "page": ln["page"],
+                        "col": ln["col"],
+                        "x0": ln["x0"],
+                        "x1": ln["x1"],
+                        "y0": ln["y0"],
+                        "y1": ln["y1"],
+                        "text": txt,
+                    }
+                )
+
+        if not merged_col:
+            continue
+        xs = sorted(v["x0"] for v in merged_col)
+        col_left = xs[max(0, min(len(xs) - 1, len(xs) // 10))]
+        for v in merged_col:
+            v["col_left"] = col_left
+            visual_lines.append(v)
+
+    if not visual_lines:
+        return []
+
+    # 2. Strategy 1: Line-start explicit numbered entries (`(1)`, `[1]`, `1.`, or `1 Author...`)
+    num_patterns = [
+        ("paren", re.compile(r"^\((\d{1,3})\)\s+(.+)$")),
+        ("bracket", re.compile(r"^\[(\d{1,3})\]\s+(.+)$")),
+        ("dot", re.compile(r"^(\d{1,3})\.\s+(.+)$")),
+        ("bare", re.compile(r"^(\d{1,3})\s+([A-Z\u4e00-\u9fff].+)$")),
+    ]
+
+    best_style: str | None = None
+    best_starts: list[tuple[int, int, str]] = []  # (line_idx, ref_num, rest_text)
+
+    for style_name, pat in num_patterns:
+        starts: list[tuple[int, int, str]] = []
+        seen_nums: set[int] = set()
+        for idx, vl in enumerate(visual_lines):
+            # Ignore deeply indented continuation lines for bare numbers (prevents matching page/volume numbers)
+            if style_name == "bare" and (vl["x0"] - vl["col_left"]) > 5.0:
+                continue
+            m = pat.match(vl["text"])
+            if not m:
+                continue
+            num = int(m.group(1))
+            if num < 1 or num > 400 or num in seen_nums:
+                continue
+            # Enforce monotonic-ish sequence (first ref should be <= 5, jumps <= 15)
+            if not starts and num > 5:
+                continue
+            if starts and (num < starts[-1][1] or num > starts[-1][1] + 15):
+                continue
+            seen_nums.add(num)
+            starts.append((idx, num, m.group(2).strip()))
+        if len(starts) > len(best_starts):
+            best_starts = starts
+            best_style = style_name
+        if len(starts) >= 5 and style_name in ("paren", "bracket", "dot"):
+            break
+
+    if len(best_starts) >= 3:
+        refs: list[dict[str, Any]] = []
+        for i, (start_idx, num, first_rest) in enumerate(best_starts):
+            end_idx = best_starts[i + 1][0] if i + 1 < len(best_starts) else len(visual_lines)
+            entry_lines = [first_rest] + [visual_lines[j]["text"] for j in range(start_idx + 1, end_idx)]
+            raw = _clean_ref_lines(entry_lines)
+            if len(raw) >= 10:
+                refs.append(_parse_single_reference(num, raw))
+        return refs
+
+    # 3. Strategy 2: Unnumbered Hanging-Indent Geometry (APA / Harvard / Oxford Bioinformatics Advances / Cell)
+    flush_count = sum(1 for v in visual_lines if (v["x0"] - v["col_left"]) <= 4.0)
+    indent_count = sum(1 for v in visual_lines if (v["x0"] - v["col_left"]) >= 6.0)
+    if flush_count >= 3 and indent_count >= 3:
+        entries_lines: list[list[str]] = []
+        for vl in visual_lines:
+            is_flush = (vl["x0"] - vl["col_left"]) <= 4.0
+            if is_flush:
+                entries_lines.append([vl["text"]])
+            elif entries_lines:
+                entries_lines[-1].append(vl["text"])
+            else:
+                entries_lines.append([vl["text"]])
+
+        refs = []
+        ref_idx = 0
+        for lines_grp in entries_lines:
+            raw = _clean_ref_lines(lines_grp)
+            if len(raw) < 20:
+                continue
+            ref_idx += 1
+            refs.append(_parse_single_reference(ref_idx, raw))
+        if len(refs) >= 3:
+            return refs
+
+    # 4. Strategy 3: Fallback flat-text regex parser
+    flat_text = " ".join(v["text"] for v in visual_lines)
+    return _extract_references(flat_text)
 
 
 def _split_block_into_paragraphs(blk: RawBlock) -> list[dict[str, Any]]:
@@ -433,58 +710,183 @@ def ingest_pdf(pdf_path: Path, paper_dir: Path, paper_id: str) -> dict[str, Any]
         if author_cands:
             authors_text = " ".join(b.text for b in sorted(author_cands, key=lambda x: x.y0))
 
-    # 2. Identify Figures & Tables across all pages
+    # 2. Identify Figures & Tables across all pages (supports ACS, Nature `|`, 2-col split captions, stacked figs & 1-col tables)
     figures: list[dict[str, Any]] = []
     figure_regions_by_page: dict[int, list[tuple[float, float, float, float]]] = {}
+    _TABLE_FOOTNOTE_RE = re.compile(
+        r"^(?:[a-f][A-Z=]|(?:Note|Notes|Abbreviations|Source\s+data)\b|Sn\s+sensitivity\b|R\s+Pearson\b|\*|†|‡)"
+    )
 
     for p_info in pages_meta:
         p = p_info["page"]
         pw, ph = p_info["width"], p_info["height"]
         p_blocks = [b for b in raw_blocks if b.page == p and not _is_margin_noise(b)]
 
-        # Find caption blocks
-        for b in p_blocks:
-            m = CAPTION_RE.match(b.text)
-            if not m:
-                continue
-            kind = m.group(1).lower()
-            num = m.group(2)
-            fig_id = f"{'table' if 'table' in kind else 'fig'}-{num}"
-            # Avoid duplicates
+        # Find caption blocks sorted top-to-bottom, left-to-right
+        caption_hits: list[tuple[RawBlock, dict[str, str]]] = []
+        for b in sorted(p_blocks, key=lambda item: (round(item.y0 / 6), item.x0)):
+            info = _match_caption(b.text)
+            if info:
+                caption_hits.append((b, info))
+
+        page_boxes: list[tuple[float, float, float, float]] = []
+        consumed_caption_siblings: set[int] = set()
+
+        for b, info in caption_hits:
+            fig_id = info["id"]
             if any(f["id"] == fig_id for f in figures):
                 continue
 
-            if "table" in kind:
-                # Table caption is typically ABOVE the table; collect table blocks below it until next body paragraph or gap
-                x0 = min(b.x0, pw * 0.08)
-                x1 = max(b.x1, pw * 0.92)
-                y0 = b.y0 - 4
-                # Find lowest block belonging to table / footnotes above main 2-col body
-                table_bottom = b.y1 + 20
-                for ob in sorted(p_blocks, key=lambda item: item.y0):
-                    if ob.y0 <= b.y1 - 2:
+            # Detect Nature-style 2-column split figure caption (right-column sibling at same y0)
+            cap_text = b.text
+            cap_x0, cap_y0, cap_x1, cap_y1 = b.x0, b.y0, b.x1, b.y1
+            if info["kind"] == "figure" and b.x1 < pw * 0.54:
+                for idx_ob, ob in enumerate(p_blocks):
+                    if ob is b or idx_ob in consumed_caption_siblings:
                         continue
-                    # Footnote lines start with italic superscript letters aRF = ... or span full width
-                    if _detect_column(ob) == 0 or ob.y0 < ph * 0.48:
-                        # Stop if a 2-col narrative block starts well below
-                        if _detect_column(ob) != 0 and len(ob.text) > 180 and ob.y0 > ph * 0.42:
-                            break
-                        table_bottom = max(table_bottom, ob.y1)
-                y1 = min(ph * 0.92, table_bottom + 6)
+                    if (
+                        abs(ob.y0 - b.y0) < 12.0
+                        and ob.x0 > b.x1 - 5
+                        and ob.x0 > pw * 0.48
+                        and not _match_caption(ob.text)
+                    ):
+                        cap_text = f"{cap_text} {ob.text}"
+                        cap_x1 = max(cap_x1, ob.x1)
+                        cap_y1 = max(cap_y1, ob.y1)
+                        consumed_caption_siblings.add(idx_ob)
+                        break
+
+            # Determine if caption sits strictly inside left or right column
+            in_left_col = cap_x1 < pw * 0.53
+            in_right_col = cap_x0 > pw * 0.47
+            is_narrow_cap = in_left_col or in_right_col
+
+            if info["kind"] == "table":
+                # Decide single-column vs full-width table
+                single_col_table = False
+                if is_narrow_cap:
+                    # Check if opposite column right below caption has dense narrative text or another caption
+                    opp_has_prose = any(
+                        (
+                            (ob.x0 > pw * 0.48 if in_left_col else ob.x1 < pw * 0.52)
+                            and ob.y1 > cap_y0
+                            and ob.y0 < cap_y1 + 140
+                            and (len(ob.text) > 160 or _match_caption(ob.text))
+                        )
+                        for ob in p_blocks
+                        if ob is not b
+                    )
+                    # Or if caption explicitly spans only one column and no full-width block exists right beneath
+                    below_full_width = any(
+                        ob.y0 >= cap_y1 - 2
+                        and ob.y0 <= cap_y1 + 90
+                        and _detect_column(ob) == 0
+                        and not _match_caption(ob.text)
+                        for ob in p_blocks
+                    )
+                    single_col_table = opp_has_prose or not below_full_width
+
+                if single_col_table and in_left_col:
+                    x0 = min(cap_x0, pw * 0.05)
+                    x1 = max(cap_x1, pw * 0.50)
+                elif single_col_table and in_right_col:
+                    x0 = min(cap_x0, pw * 0.50)
+                    x1 = max(cap_x1, pw * 0.95)
+                else:
+                    x0 = min(cap_x0, pw * 0.05)
+                    x1 = max(cap_x1, pw * 0.95)
+
+                y0 = max(ph * 0.045, cap_y0 - 4)
+                table_bottom = cap_y1 + 18
+
+                # Next caption below inside overlapping horizontal band acts as hard lower bound
+                next_cap_y0 = ph * 0.94
+                for ob_cap, _ in caption_hits:
+                    if ob_cap is b or ob_cap.y0 <= cap_y1:
+                        continue
+                    if ob_cap.x1 > x0 + 10 and ob_cap.x0 < x1 - 10:
+                        next_cap_y0 = min(next_cap_y0, ob_cap.y0 - 6)
+
+                col_blocks_below = sorted(
+                    (
+                        ob
+                        for ob in p_blocks
+                        if ob is not b
+                        and ob.y0 >= cap_y1 - 2
+                        and ob.y0 < next_cap_y0
+                        and ob.x1 > x0 + 8
+                        and ob.x0 < x1 - 8
+                    ),
+                    key=lambda item: item.y0,
+                )
+                prev_y1 = cap_y1
+                for ob in col_blocks_below:
+                    if _match_caption(ob.text):
+                        break
+                    is_fn = bool(_TABLE_FOOTNOTE_RE.match(ob.text.strip()))
+                    # Stop at narrative prose paragraph starting below the table
+                    if len(ob.text) > 220 and not is_fn and (ob.y0 - prev_y1) > 10:
+                        break
+                    # Stop if there's a big whitespace break after table rows/footnotes
+                    if table_bottom > cap_y1 + 40 and (ob.y0 - prev_y1) > 36 and not is_fn:
+                        break
+                    table_bottom = max(table_bottom, ob.y1)
+                    prev_y1 = max(prev_y1, ob.y1)
+                    if is_fn and ob.y0 > cap_y1 + 45:
+                        # Table footnote usually marks the exact bottom of the table
+                        break
+
+                y1 = min(next_cap_y0, ph * 0.95, table_bottom + 6)
             else:
-                # Figure graphic is typically ABOVE its caption (top of page down to caption bottom)
-                # Find lowest body block above the figure (if figure is mid-page) or start from top margin
-                x0 = min(b.x0, pw * 0.08)
-                x1 = max(b.x1, pw * 0.92)
-                y1 = b.y1 + 4
-                y0 = ph * 0.068  # top content margin
-                # Check if there is full-width body text well above caption
+                # Figure graphic is typically ABOVE its caption
+                single_col_fig = False
+                if is_narrow_cap:
+                    # Single-column figure only if the opposite column directly above caption holds dense narrative prose
+                    opp_prose_above = any(
+                        (
+                            (ob.x0 > pw * 0.48 if in_left_col else ob.x1 < pw * 0.52)
+                            and ob.y1 > cap_y0 - 180
+                            and ob.y0 < cap_y0 - 10
+                            and len(ob.text) > 180
+                            and not _match_caption(ob.text)
+                        )
+                        for ob in p_blocks
+                    )
+                    single_col_fig = opp_prose_above
+
+                if single_col_fig and in_left_col:
+                    x0 = min(cap_x0, pw * 0.05)
+                    x1 = max(cap_x1, pw * 0.50)
+                elif single_col_fig and in_right_col:
+                    x0 = min(cap_x0, pw * 0.50)
+                    x1 = max(cap_x1, pw * 0.95)
+                else:
+                    x0 = min(cap_x0, pw * 0.05)
+                    x1 = max(cap_x1, pw * 0.95)
+
+                y1 = min(ph * 0.96, cap_y1 + 5)
+                y0 = ph * 0.055  # top content margin
+
+                # Clamp below any previously extracted figure/table box on the same page in overlapping X span
+                for px0, py0, px1, py1 in page_boxes:
+                    if py1 < cap_y0 - 20 and px1 > x0 + 15 and px0 < x1 - 15:
+                        y0 = max(y0, py1 + 6)
+
+                # Clamp below any narrative prose paragraph clearly above the figure graphic
                 for ob in p_blocks:
-                    if ob.y1 < b.y0 - 140 and len(ob.text) > 250 and not CAPTION_RE.match(ob.text):
-                        # Figure is in the lower half of the page
+                    if ob is b:
+                        continue
+                    if (
+                        ob.y1 < cap_y0 - 80
+                        and ob.x1 > x0 + 12
+                        and ob.x0 < x1 - 12
+                        and len(ob.text) > 180
+                        and not _match_caption(ob.text)
+                    ):
                         y0 = max(y0, ob.y1 + 6)
 
             box = (x0, y0, x1, y1)
+            page_boxes.append(box)
             figure_regions_by_page.setdefault(p, []).append(box)
             out_img = figs_dir / f"{fig_id}.png"
             _crop_pdf_box(rendered_pages[p], pw, ph, box, out_img, pad=6)
@@ -492,10 +894,10 @@ def ingest_pdf(pdf_path: Path, paper_dir: Path, paper_id: str) -> dict[str, Any]
             figures.append(
                 {
                     "id": fig_id,
-                    "label": f"{m.group(1).capitalize()} {num}",
-                    "kind": "table" if "table" in kind else "figure",
+                    "label": info["label"],
+                    "kind": info["kind"],
                     "page": p,
-                    "caption": b.text,
+                    "caption": cap_text,
                     "image": f"assets/figures/{fig_id}.png",
                     "bbox": list(box),
                 }
@@ -503,13 +905,14 @@ def ingest_pdf(pdf_path: Path, paper_dir: Path, paper_id: str) -> dict[str, Any]
 
     # 3. Extract body slices in true reading order (Page -> Full-width top -> Left col -> Right col)
     slices: list[dict[str, Any]] = []
-    ref_blocks_text: list[str] = []
+    ref_lines: list[dict[str, Any]] = []
     all_urls: set[str] = set()
     all_dois: set[str] = set()
     github_repos: set[str] = set()
 
     current_section = "abstract"
     in_references = False
+    references_ended = False
     slice_counter = 0
 
     for p_info in pages_meta:
@@ -600,6 +1003,38 @@ def ingest_pdf(pdf_path: Path, paper_dir: Path, paper_id: str) -> dict[str, Any]
         ordered_blocks = full_col + left_col + right_col
 
         for blk in ordered_blocks:
+            blk_col = _detect_column(blk)
+            blk_txt = blk.text.strip()
+
+            # Check References section header BEFORE paragraph splitting (preserves split number-column blocks like "1."!)
+            if not in_references and (
+                (SECTION_PATTERNS[-1][1].match(blk_txt) and len(blk_txt) <= 40)
+                or (blk.lines and SECTION_PATTERNS[-1][1].match(blk.lines[0]["text"].strip()) and len(blk.lines[0]["text"].strip()) <= 35)
+            ):
+                in_references = True
+                current_section = "references"
+                for ln in blk.lines[1:]:
+                    ref_lines.append({"page": p, "col": blk_col, **ln})
+                continue
+
+            if in_references:
+                if references_ended:
+                    continue
+                # Stop at post-reference sections (Acknowledgements, Author contributions, Competing interests, etc.)
+                if (
+                    len(blk.lines) <= 2 and _POST_REF_STOP_RE.match(blk_txt)
+                ) or (
+                    blk.lines and _POST_REF_STOP_RE.match(blk.lines[0]["text"].strip())
+                ):
+                    references_ended = True
+                    continue
+                # Skip publisher copyright / Open Access page footers inside reference pages
+                if _REF_NOISE_BLOCK_RE.match(blk_txt):
+                    continue
+                for ln in blk.lines:
+                    ref_lines.append({"page": p, "col": blk_col, **ln})
+                continue
+
             sub_paras = _split_block_into_paragraphs(blk)
             for para in sub_paras:
                 txt = para["text"].strip()
@@ -615,7 +1050,8 @@ def ingest_pdf(pdf_path: Path, paper_dir: Path, paper_id: str) -> dict[str, Any]
                         break
 
                 if in_references or current_section == "references":
-                    ref_blocks_text.append(txt)
+                    for ln in blk.lines:
+                        ref_lines.append({"page": p, "col": blk_col, **ln})
                     continue
 
                 if current_section == "associated":
@@ -629,11 +1065,20 @@ def ingest_pdf(pdf_path: Path, paper_dir: Path, paper_id: str) -> dict[str, Any]
                 if len(txt) < 45:
                     continue
 
-                # Check figure/table mentions in this paragraph (excluding Supplementary Figures/Tables)
+                # Check figure/table mentions in this paragraph (excluding Supplementary Figures/Tables unless detected)
                 linked_figs: list[str] = []
-                for fm in re.finditer(r"(?<!Supplementary\s)\b(Figure|Fig\.|Table)\s+(\d+)", txt, re.I):
-                    prefix = "table" if "table" in fm.group(1).lower() else "fig"
-                    fid = f"{prefix}-{fm.group(2)}"
+                for fm in re.finditer(r"(?<!Supplementary\s)\b(Extended\s+Data\s+Fig\.?|Figure|Fig\.?|Table|Scheme)\s*(S?\d+)", txt, re.I):
+                    raw_k = fm.group(1).lower()
+                    fnum = fm.group(2).lower()
+                    if "table" in raw_k:
+                        prefix = "table"
+                    elif "extended" in raw_k:
+                        prefix = "ext-fig"
+                    elif "scheme" in raw_k:
+                        prefix = "scheme"
+                    else:
+                        prefix = "fig"
+                    fid = f"{prefix}-{fnum}"
                     if fid not in linked_figs and any(f["id"] == fid for f in figures):
                         linked_figs.append(fid)
 
@@ -666,7 +1111,7 @@ def ingest_pdf(pdf_path: Path, paper_dir: Path, paper_id: str) -> dict[str, Any]
                     }
                 )
 
-    references = _extract_references(" ".join(ref_blocks_text))
+    references = _extract_references_from_lines(ref_lines)
     valid_ref_nums = {r["number"] for r in references}
     if valid_ref_nums:
         for s in slices:

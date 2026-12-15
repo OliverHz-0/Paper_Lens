@@ -328,6 +328,16 @@ def _run_zotero_import_job(
 def _run_analyze_job(job_id: str, paper_id: str) -> None:
     try:
         pdir = DATA_DIR / paper_id
+        m_path = pdir / "manifest.json"
+        pdf_path = pdir / "source.pdf"
+        if m_path.exists() and pdf_path.exists():
+            try:
+                m_cur = json.loads(m_path.read_text(encoding="utf-8"))
+                if not m_cur.get("figures"):
+                    _set_job(job_id, status="running", progress=15, message="检测到旧版未切出图表，正在重新解析 PDF 并自动裁切高清图表...")
+                    ingest_pdf(pdf_path, pdir, paper_id)
+            except Exception:
+                pass
         run_llm_deep_analysis(
             pdir,
             progress_cb=lambda pct, msg: _set_job(job_id, status="running", progress=pct, message=msg),

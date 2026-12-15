@@ -100,24 +100,34 @@ def _call_chat_completion(messages: list[dict[str, str]], max_tokens: int = 4096
         return data["choices"][0]["message"]["content"]
 
 
+def _repair_json_text(raw: str) -> str:
+    """Repair common LLM JSON glitches: control chars and trailing commas."""
+    s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", raw)
+    s = re.sub(r",\s*([}\]])", r"\1", s)
+    return s
+
+
 def _extract_json_block(text: str) -> Any:
     text = text.strip()
     m = re.search(r"```(?:json)?\s*([\s\S]+?)\s*```", text)
     if m:
         text = m.group(1).strip()
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        # Fallback: extract outermost {...} or [...]
-        for open_c, close_c in (("{", "}"), ("[", "]")):
-            s = text.find(open_c)
-            e = text.rfind(close_c)
-            if s != -1 and e > s:
-                try:
-                    return json.loads(text[s : e + 1])
-                except Exception:
-                    pass
-        raise
+
+    candidates = [text]
+    for open_c, close_c in (("{", "}"), ("[", "]")):
+        s = text.find(open_c)
+        e = text.rfind(close_c)
+        if s != -1 and e > s:
+            candidates.append(text[s : e + 1])
+
+    last_err: Exception | None = None
+    for cand in candidates:
+        for attempt in (cand, _repair_json_text(cand)):
+            try:
+                return json.loads(attempt)
+            except json.JSONDecodeError as exc:
+                last_err = exc
+    raise last_err or json.JSONDecodeError("Empty JSON response", text, 0)
 
 
 def test_llm_connection(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -365,24 +375,422 @@ def build_structural_fallback(paper_dir: Path) -> dict[str, Any]:
     return analysis
 
 
+def _normalize_figure_notes(
+    raw_notes: Any, figures: list[dict[str, Any]], slices: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Normalize figure_notes keys to match manifest figures' exact IDs and guarantee valid anchor slices."""
+    if not isinstance(raw_notes, dict):
+        raw_notes = {}
+    valid_ids = {f["id"] for f in figures}
+    # Build lookup aliases (e.g. "figure 1", "fig 1", "fig_1", "table 1") -> canonical fid
+    alias_map: dict[str, str] = {}
+    for f in figures:
+        fid = f["id"]
+        alias_map[fid.lower()] = fid
+        alias_map[fid.lower().replace("-", "_")] = fid
+        alias_map[fid.lower().replace("-", " ")] = fid
+        alias_map[(f.get("label") or "").lower()] = fid
+        m = re.match(r"^(fig|table|scheme|ext-fig)-(.+)$", fid)
+        if m:
+            kind, num = m.group(1), m.group(2)
+            if kind == "fig":
+                alias_map[f"figure {num}"] = fid
+                alias_map[f"fig. {num}"] = fid
+                alias_map[f"fig {num}"] = fid
+                alias_map[f"fig{num}"] = fid
+            elif kind == "table":
+                alias_map[f"table {num}"] = fid
+                alias_map[f"tab. {num}"] = fid
+                alias_map[f"table{num}"] = fid
+
+    normalized: dict[str, Any] = {}
+    for k, val in raw_notes.items():
+        if not isinstance(val, dict):
+            continue
+        k_low = str(k).strip().lower()
+        target = alias_map.get(k_low) or (k if k in valid_ids else None)
+        if target:
+            normalized[target] = val
+        elif not valid_ids:
+            normalized[k] = val
+
+    # Ensure valid insert_after_slice & related_slices for every present figure note
+    slice_id_set = {s["id"] for s in slices}
+    for f in figures:
+        fid = f["id"]
+        if fid not in normalized:
+            continue
+        note = normalized[fid]
+        citing = [s["id"] for s in slices if fid in (s.get("linked_figures") or [])]
+        rel = [sid for sid in (note.get("related_slices") or []) if sid in slice_id_set]
+        if not rel:
+            rel = citing[:6]
+        note["related_slices"] = rel
+        ins = note.get("insert_after_slice")
+        if ins not in slice_id_set:
+            if citing:
+                note["insert_after_slice"] = citing[0]
+            else:
+                note["insert_after_slice"] = next(
+                    (s["id"] for s in slices if s["page"] >= f["page"]),
+                    slices[-1]["id"] if slices else "S01",
+                )
+    return normalized
+
+
+def _analyze_missing_figures(
+    manifest: dict[str, Any],
+    analysis: dict[str, Any],
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Dedicated batched LLM pass ensuring EVERY detected Figure & Table receives a rich figure_note."""
+    figures = manifest.get("figures", [])
+    slices = manifest.get("slices", [])
+    if not figures:
+        return analysis
+
+    notes = _normalize_figure_notes(analysis.get("figure_notes"), figures, slices)
+    missing = [
+        f
+        for f in figures
+        if f["id"] not in notes
+        or not (notes[f["id"]].get("plain_summary") and notes[f["id"]].get("how_to_read"))
+    ]
+
+    if missing:
+        batch_size = 6
+        total_b = max(1, (len(missing) + batch_size - 1) // batch_size)
+        for bi in range(0, len(missing), batch_size):
+            batch = missing[bi : bi + batch_size]
+            cur = bi // batch_size + 1
+            if progress_cb:
+                progress_cb(
+                    46 + int((cur / total_b) * 8),
+                    f"正在深度解读论文图表与数据表（第 {cur}/{total_b} 批，共 {len(missing)} 张）...",
+                )
+            items_txt: list[str] = []
+            for f in batch:
+                fid = f["id"]
+                citing = [s for s in slices if fid in (s.get("linked_figures") or [])][:4]
+                if not citing:
+                    citing = [s for s in slices if abs(s.get("page", 0) - f.get("page", 0)) <= 1][:3]
+                ctx_lines = "\n".join(
+                    f"  - [{s['id']} | P{s['page']}] {s['text'][:320]}" for s in citing
+                )
+                items_txt.append(
+                    f"### {fid} ({f.get('label')}, P{f.get('page')}, kind={f.get('kind')})\n"
+                    f"原始图注/表题：{f.get('caption', '')}\n"
+                    f"相关正文段落：\n{ctx_lines or '  （同页上下文）'}"
+                )
+
+            fig_prompt = f"""你是一位面向零基础读者的科研论文图表解读专家。
+请为下面列出的每一张论文图表/数据表生成深度、通俗、准确的中文解读，严格返回合法 JSON，键为下方给出的精确 ID（如 "{batch[0]['id']}"）：
+{{
+  "{batch[0]['id']}": {{
+    "title_zh": "简洁准确的中文图题/表题",
+    "caption_zh": "原始图注或表题的忠实完整中文翻译",
+    "plain_summary": "一句话看懂这张图/表的核心结论（50-100字）",
+    "how_to_read": "零基础看图/看表指南：坐标轴/列含义、颜色或分组代表什么、最该关注哪个数字或趋势（80-150字）",
+    "subpanels": [{{"label": "(a) 子图或关键指标", "detail": "该子图或指标展示了什么、得出什么结论"}}],
+    "context_connection": "这张图/表与正文哪些段落直接关联？承接了什么假设、证明了什么结论？",
+    "insert_after_slice": "建议插在逐段精读的哪个 slice ID 后面（必须从上方相关段落 ID 中选取）",
+    "related_slices": ["S10", "S12"]
+  }}
+}}
+
+要求：
+1. 必须为以下全部 {len(batch)} 张图表生成对应键（不可遗漏任何一张）：{', '.join(f['id'] for f in batch)}。
+2. 严禁编造论文中不存在的数值或结论。
+
+待解读图表清单：
+{"\n\n".join(items_txt)}
+"""
+            try:
+                raw_f = _call_chat_completion(
+                    [{"role": "system", "content": "输出严格有效的 JSON。"}, {"role": "user", "content": fig_prompt}],
+                    max_tokens=4096,
+                )
+                parsed_f = _extract_json_block(raw_f)
+                if isinstance(parsed_f, dict):
+                    notes.update(_normalize_figure_notes(parsed_f, batch, slices))
+            except Exception:
+                pass
+
+    # Deterministic safety net for any still-missing figure so UI always shows it cleanly
+    for f in figures:
+        fid = f["id"]
+        if fid not in notes:
+            citing = [s["id"] for s in slices if fid in (s.get("linked_figures") or [])]
+            notes[fid] = {
+                "title_zh": f"{f.get('label', fid)}（第 {f.get('page')} 页）",
+                "caption_zh": (f.get("caption") or "")[:360],
+                "plain_summary": (f.get("caption") or "")[:240],
+                "how_to_read": "点击图片可全屏放大查看细节，并对照下方关联原文段落理解实验结论。",
+                "subpanels": [],
+                "context_connection": "与正文相关章节对应，可点击下方原文锚点跳转核对。",
+                "insert_after_slice": citing[0]
+                if citing
+                else next(
+                    (s["id"] for s in slices if s["page"] >= f["page"]),
+                    slices[-1]["id"] if slices else "S01",
+                ),
+                "related_slices": citing[:6],
+            }
+
+    analysis["figure_notes"] = _normalize_figure_notes(notes, figures, slices)
+
+    # Ensure every detected figure is linked in at least one dimension (fallback into results)
+    dims = analysis.get("dimensions") or []
+    linked_in_dims = {fid for d in dims for fid in (d.get("figure_ids") or [])}
+    unlinked = [f["id"] for f in figures if f["id"] not in linked_in_dims]
+    if unlinked and dims:
+        res_dim = next((d for d in dims if d.get("key") == "results"), dims[-1])
+        res_dim["figure_ids"] = list(dict.fromkeys((res_dim.get("figure_ids") or []) + unlinked))
+
+    return analysis
+
+
+def backfill_figure_notes(
+    paper_dir: Path, progress_cb: Callable[[int, str], None] | None = None
+) -> dict[str, Any]:
+    """Backfill missing LLM figure_notes on an already-analyzed paper without redoing slice translations."""
+    manifest = json.loads((paper_dir / "manifest.json").read_text(encoding="utf-8"))
+    analysis_path = paper_dir / "analysis.json"
+    analysis = (
+        json.loads(analysis_path.read_text(encoding="utf-8"))
+        if analysis_path.exists()
+        else build_structural_fallback(paper_dir)
+    )
+    analysis = _analyze_missing_figures(manifest, analysis, progress_cb=progress_cb)
+    analysis_path.write_text(json.dumps(analysis, indent=2, ensure_ascii=False), encoding="utf-8")
+    if progress_cb:
+        progress_cb(100, "图表深度解读已补全！")
+    return analysis
+
+
+def _has_real_translation(note: Any) -> bool:
+    """Return True iff a slice_note contains a genuine LLM Chinese translation."""
+    if not isinstance(note, dict):
+        return False
+    tz = (note.get("translation_zh") or "").strip()
+    if not tz or len(tz) < 4:
+        return False
+    if "快速结构化切图模式" in tz or "多次重试未成功" in tz:
+        return False
+    return True
+
+
+def _chunk_slices_by_budget(
+    slices: list[dict[str, Any]], max_slices: int = 5, max_chars: int = 3600
+) -> list[list[dict[str, Any]]]:
+    """Group slices by BOTH count and total character length so LLM JSON output never truncates."""
+    batches: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    cur_chars = 0
+    for s in slices:
+        slen = len(s.get("text") or "")
+        if cur and (len(cur) >= max_slices or cur_chars + slen > max_chars):
+            batches.append(cur)
+            cur = []
+            cur_chars = 0
+        cur.append(s)
+        cur_chars += slen
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def _normalize_slice_keys(parsed: Any, batch: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Map case/format variants (e.g. `s21`, `slice_21`, `21`) back to exact slice IDs in batch."""
+    if not isinstance(parsed, dict):
+        return {}
+    alias: dict[str, str] = {}
+    for s in batch:
+        sid = s["id"]
+        num = re.sub(r"^S0*", "", sid, flags=re.I)
+        alias[sid.lower()] = sid
+        alias[f"slice_{sid.lower()}"] = sid
+        alias[f"slice-{sid.lower()}"] = sid
+        if num:
+            alias[f"s{num}"] = sid
+            alias[f"slice_{num}"] = sid
+            alias[num] = sid
+
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in parsed.items():
+        if not isinstance(v, dict):
+            continue
+        target = alias.get(str(k).strip().lower())
+        if target:
+            out[target] = v
+    return out
+
+
+def _translate_slice_batch_resilient(
+    batch: list[dict[str, Any]],
+    out_notes: dict[str, Any],
+    *,
+    is_retry: bool = False,
+) -> None:
+    """Translate a batch of slices with automatic divide-and-conquer retry until 100% coverage."""
+    if not batch:
+        return
+
+    ids_csv = ", ".join(s["id"] for s in batch)
+    batch_text = "\n\n".join(
+        f"[{s['id']} | P{s['page']} | {s['section']}]\n{s['text']}" for s in batch
+    )
+
+    if len(batch) == 1 and is_retry:
+        s0 = batch[0]
+        prompt = f"""请将下面这篇已发表学术论文的单个英文段落客观、准确地翻译为中文，并做简要阅读导读。
+严格返回合法 JSON（不要输出其他文字），键必须为 "{s0['id']}"：
+{{
+  "{s0['id']}": {{
+    "heading": "6-14字中文小标题",
+    "translation_zh": "完整、忠实、通顺的中文逐句翻译（保留关键数据与术语）",
+    "role": "这段在论文中的逻辑作用（40-80字）",
+    "plain_explanation": "面向非专业读者的通俗大白话解释（60-120字）",
+    "key_takeaways": ["要点1", "要点2"],
+    "terms": ["术语1"]
+  }}
+}}
+
+原文段落（{s0['id']}，第 {s0['page']} 页）：
+{s0['text']}
+"""
+        max_tok = 2400
+    else:
+        first_id = batch[0]["id"]
+        prompt = f"""请对以下已发表学术论文的 {len(batch)} 个英文段落逐段进行准确中文翻译与零基础科普导读。
+严格返回合法 JSON，必须包含以下全部 {len(batch)} 个段落键（一个都不能遗漏）：{ids_csv}。
+格式示例：
+{{
+  "{first_id}": {{
+    "heading": "给这段起一个 6-14 字的中文小标题",
+    "translation_zh": "【忠实中文翻译】将这段英文原文完整、准确、通顺地逐句翻译为中文，不遗漏关键数据、公式符号与实验条件",
+    "role": "【写作与逻辑作用】这段话为什么出现在这里？承接了什么、论证了什么？（50-90字）",
+    "plain_explanation": "【零基础人话翻译】抛开晦涩术语，用通俗易懂的语言或类比讲透这段话的意思（70-140字）",
+    "key_takeaways": ["核心信息点1", "核心信息点2"],
+    "terms": ["本段涉及的关键术语1", "术语2"]
+  }}
+}}
+
+待解读段落：
+{batch_text}
+"""
+        max_tok = 8192
+
+    blocked_by_filter = False
+    try:
+        raw_s2 = _call_chat_completion(
+            [{"role": "system", "content": "你是严谨的学术论文翻译助手，只输出合法 JSON。"}, {"role": "user", "content": prompt}],
+            max_tokens=max_tok,
+        )
+        if "blocked by" in raw_s2.lower() and "filters" in raw_s2.lower():
+            blocked_by_filter = True
+        else:
+            parsed_b = _extract_json_block(raw_s2)
+            norm = _normalize_slice_keys(parsed_b, batch)
+            for sid, note in norm.items():
+                if _has_real_translation(note):
+                    out_notes[sid] = note
+    except Exception as exc:
+        print(f"[PaperLens] Slice batch [{ids_csv}] error: {exc}", flush=True)
+
+    still_missing = [s for s in batch if not _has_real_translation(out_notes.get(s["id"]))]
+    if not still_missing:
+        return
+
+    if len(still_missing) > 1:
+        mid = len(still_missing) // 2
+        _translate_slice_batch_resilient(still_missing[:mid], out_notes, is_retry=True)
+        _translate_slice_batch_resilient(still_missing[mid:], out_notes, is_retry=True)
+        return
+
+    if not is_retry:
+        _translate_slice_batch_resilient(still_missing, out_notes, is_retry=True)
+        if _has_real_translation(out_notes.get(still_missing[0]["id"])):
+            return
+
+    s = still_missing[0]
+    reason_msg = (
+        "（当前模型因包含病原体/动物实验关键词触发安全过滤，暂未返回译文；可在右上角设置切换其他兼容 API 模型后点击「重新解读」补译此段。）"
+        if blocked_by_filter
+        else "（该段自动翻译多次重试未成功，请点击右上角或论文页重新补译。）"
+    )
+    out_notes[s["id"]] = {
+        "heading": f"{s['section_label']} · P{s['page']}",
+        "translation_zh": reason_msg,
+        "role": "正文关键段落。",
+        "plain_explanation": s["text"][:220],
+        "key_takeaways": [],
+        "terms": [],
+    }
+
+
+def backfill_missing_slices(
+    paper_dir: Path, progress_cb: Callable[[int, str], None] | None = None
+) -> dict[str, Any]:
+    """Backfill ONLY slices missing a real Chinese translation in analysis.json."""
+    manifest = json.loads((paper_dir / "manifest.json").read_text(encoding="utf-8"))
+    analysis_path = paper_dir / "analysis.json"
+    analysis = (
+        json.loads(analysis_path.read_text(encoding="utf-8"))
+        if analysis_path.exists()
+        else build_structural_fallback(paper_dir)
+    )
+    slices = manifest.get("slices", [])
+    notes = analysis.setdefault("slice_notes", {})
+
+    missing = [s for s in slices if not _has_real_translation(notes.get(s["id"]))]
+    if not missing:
+        if progress_cb:
+            progress_cb(100, "所有段落均已完成中文翻译！")
+        return analysis
+
+    batches = _chunk_slices_by_budget(missing, max_slices=5, max_chars=3600)
+    total_b = len(batches)
+    for idx, batch in enumerate(batches, start=1):
+        if progress_cb:
+            pct = int((idx / total_b) * 95)
+            progress_cb(pct, f"正在补译缺失段落（第 {idx}/{total_b} 批，共 {len(missing)} 段）...")
+        _translate_slice_batch_resilient(batch, notes)
+        analysis_path.write_text(json.dumps(analysis, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    if progress_cb:
+        progress_cb(100, f"已补齐 {len(missing)} 段缺失的中文翻译！")
+    return analysis
+
+
 def run_llm_deep_analysis(
     paper_dir: Path, progress_cb: Callable[[int, str], None] | None = None
 ) -> dict[str, Any]:
-    """Run full 2-stage LLM deep analysis: (1) Global 6-dim + glossary + figures, (2) Batched slice-by-slice explanations."""
+    """Run full 3-stage LLM deep analysis with 100% figure & resilient budget-batched slice translation coverage."""
     manifest = json.loads((paper_dir / "manifest.json").read_text(encoding="utf-8"))
     slices = manifest.get("slices", [])
     figures = manifest.get("figures", [])
 
     if progress_cb:
-        progress_cb(35, "正在调用大模型提炼六大核心维度、零基础通俗科普与术语词典...")
+        progress_cb(25, "正在调用大模型提炼六大核心维度、零基础通俗科普与术语词典...")
 
-    # Build compact full-paper digest for Stage 1
-    digest_lines = [f"Title: {manifest.get('title')}", f"Authors: {manifest.get('authors')}"]
+    header_lines = [f"Title: {manifest.get('title')}", f"Authors: {manifest.get('authors')}"]
+    fig_lines = [
+        f"[{f['id']} | {f.get('label')} | P{f['page']}] {f['caption'][:420]}"
+        for f in figures
+    ]
+    fig_block = ("=== 全部检测到的图表与表格清单（必须逐一在 figure_notes 和 dimensions.figure_ids 中使用这些精确 ID）===\n" + "\n".join(fig_lines)) if fig_lines else ""
+
+    slice_budget = max(12000, 28000 - len(fig_block) - 500)
+    slice_lines: list[str] = []
+    cur_len = 0
     for s in slices:
-        digest_lines.append(f"[{s['id']} | P{s['page']} | {s['section']}] {s['text'][:650]}")
-    for f in figures:
-        digest_lines.append(f"[{f['id']} | P{f['page']}] {f['caption'][:350]}")
-    full_digest = "\n".join(digest_lines)[:28000]
+        line = f"[{s['id']} | P{s['page']} | {s['section']}] {s['text'][:520]}"
+        if cur_len + len(line) > slice_budget:
+            break
+        slice_lines.append(line)
+        cur_len += len(line)
+    full_digest = "\n".join(header_lines + ([fig_block] if fig_block else []) + ["=== 正文段落摘要 ==="] + slice_lines)
 
     stage1_prompt = f"""你是一位顶级的跨学科科研论文解读专家，特别擅长把艰深的生物/AI/医学/物理论文讲给【完全没有该专业背景】的聪明外行听。
 请彻底分析下面这篇论文，并严格返回合法的 JSON（不要附加任何多余文字），格式如下：
@@ -442,72 +850,36 @@ def run_llm_deep_analysis(
 要求：
 1. glossary 至少提炼 12-18 个最关键的专业术语。
 2. slice_ids 与 figure_ids 必须严格使用下面给出的真实 ID（如 S01, fig-1, table-1）。
-3. 严禁编造论文中不存在的数据。
+3. figure_notes 尽量覆盖下面图表清单中的每一张重要图表。
+4. 严禁编造论文中不存在的数据。
 
 论文全文摘要与切片：
 {full_digest}
 """
     raw_s1 = _call_chat_completion(
         [{"role": "system", "content": "输出严格有效的 JSON。"}, {"role": "user", "content": stage1_prompt}],
-        max_tokens=4096,
+        max_tokens=6000,
     )
     analysis = _extract_json_block(raw_s1)
     analysis["mode"] = "llm_deep"
     analysis.setdefault("slice_notes", {})
 
-    # Stage 2: Batch slices (10 per batch) for thorough paragraph-by-paragraph analysis
-    batch_size = 10
-    total_batches = max(1, (len(slices) + batch_size - 1) // batch_size)
-    for b_idx in range(0, len(slices), batch_size):
-        batch = slices[b_idx : b_idx + batch_size]
-        cur_b = b_idx // batch_size + 1
+    # Stage 1.5: Guarantee 100% Figure & Table deep analysis coverage
+    analysis = _analyze_missing_figures(manifest, analysis, progress_cb=progress_cb)
+
+    analysis_path = paper_dir / "analysis.json"
+    analysis_path.write_text(json.dumps(analysis, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    # Stage 2: Budget-aware batching (max 5 slices / 3600 chars) + divide-and-conquer auto-retry
+    batches = _chunk_slices_by_budget(slices, max_slices=5, max_chars=3600)
+    total_batches = max(1, len(batches))
+    for cur_b, batch in enumerate(batches, start=1):
         if progress_cb:
-            pct = 50 + int((cur_b / total_batches) * 45)
+            pct = 55 + int((cur_b / total_batches) * 43)
             progress_cb(pct, f"正在逐段精读与大白话翻译（第 {cur_b}/{total_batches} 批）...")
+        _translate_slice_batch_resilient(batch, analysis["slice_notes"])
+        analysis_path.write_text(json.dumps(analysis, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        batch_text = "\n".join(
-            f"[{s['id']} | P{s['page']} | {s['section']}] {s['text']}" for s in batch
-        )
-        stage2_prompt = f"""请对以下论文原文段落逐段进行深度解读，面向【无相关专业背景】的读者。
-返回严格 JSON，键为段落 ID（如 "S01"）：
-{{
-  "S01": {{
-    "heading": "给这段起一个 6-14 字的中文小标题",
-    "translation_zh": "【忠实中文翻译】将这段英文原文完整、准确、通顺地逐句翻译为中文，不遗漏关键数据与实验条件",
-    "role": "【写作与逻辑作用】这段话为什么出现在这里？承接了什么、论证了什么？（50-100字）",
-    "plain_explanation": "【零基础人话翻译】彻底抛开晦涩术语，用通俗易懂的语言或类比讲透这段话的意思（80-160字）",
-    "key_takeaways": ["核心信息点1", "核心信息点2"],
-    "terms": ["本段涉及的关键术语1", "术语2"]
-  }}
-}}
-
-待解读段落：
-{batch_text}
-"""
-        try:
-            raw_s2 = _call_chat_completion(
-                [{"role": "system", "content": "输出严格有效的 JSON。"}, {"role": "user", "content": stage2_prompt}],
-                max_tokens=4096,
-            )
-            parsed_b = _extract_json_block(raw_s2)
-            if isinstance(parsed_b, dict):
-                analysis["slice_notes"].update(parsed_b)
-        except Exception:
-            for s in batch:
-                analysis["slice_notes"].setdefault(
-                    s["id"],
-                    {
-                        "heading": f"{s['section_label']} · P{s['page']}",
-                        "role": "正文关键段落。",
-                        "plain_explanation": s["text"][:220],
-                        "key_takeaways": [],
-                        "terms": [],
-                    },
-                )
-
-    (paper_dir / "analysis.json").write_text(
-        json.dumps(analysis, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
     if progress_cb:
         progress_cb(100, "AI 深度剖析完成！")
     return analysis
