@@ -863,7 +863,9 @@ function renderSlices() {
   $("#figureNotice").textContent = issues.length
     ? "图表核对 · " + issues.map((i) => {
         if (i.type === "missing_number") return `缺少 ${i.label}`;
-        if (i.type === "unmatched_caption") return `P${i.page} ${i.label} 未匹配图像`;
+        if (i.reason === "external") return `P${i.page} ${i.label} 外部附件待核对`; // 提醒说明文字指向原文外部。
+        if (i.reason === "continuation") return `P${i.page} ${i.label} 续表待核对`; // 不把存疑续页显示成已识别表格。
+        if (i.type === "unmatched_caption") return `P${i.page} ${i.label} 未匹配图像`; // 兼容未标原因的历史提示。
         return `P${i.page} 未匹配图注`;
       }).filter((v, i, all) => all.indexOf(v) === i).join(" · ")
     : "";

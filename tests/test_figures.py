@@ -205,12 +205,38 @@ class Figures(unittest.TestCase):
             for i, title in enumerate(("Table 2. Results", "Table 2 (continued)"), 1):
                 blocks.extend([block(title, 50, 60, page=i), block("Data row", 50, 90, page=i)])
             figures, _, issues = extract_figures(root / "test.pdf", [{}, {}], blocks, root)
-            self.assertEqual(figures[1]["continued_from"], figures[0]["id"])
-            self.assertEqual(len({f["image"] for f in figures}), 2)
+            self.assertEqual([f["id"] for f in figures], ["table-2"])  # 无表线的续页只给核对提示，不能凭空白伪造第二张表。
             self.assertIn(dict(type="missing_number", label="Table 1"), issues)
             self.assertEqual(sum(i["type"] == "unmatched_caption" for i in issues), 2)
             with Image.open(root / "table-2.png") as im:
                 self.assertAlmostEqual(im.info["dpi"][0], 300, places=1)
+
+    def test_wide_row_and_barriers(self):  # 通栏图注应接回左右分开的图块。
+        caption = block("Figure 1. Overview", 50, 318, 500)  # 图注覆盖三列。
+        paths = [Box(x, 110, x + 120, 300) for x in (50, 240, 430)]  # 各列同高，间距较大。
+        ((_, box, matched),) = regions([caption], paths=paths)  # 只产生一个整图。
+        self.assertTrue(matched and box.x0 < 50 and box.x1 > 550)  # 最外列不能丢失。
+        narrow = block("Figure 1. Single column", 50, 318, 120)  # 不足以支持合并。
+        self.assertEqual(len(regions([narrow], paths=paths)), 3)  # 两列保留核对入口。
+        rule = Box(30, 195, 560, 196)  # 跨越全页的分隔线。
+        self.assertEqual(len(regions([caption], paths=paths + [rule])), 3)  # 分隔线阻止补列。
+
+    def test_two_column_trailing_lines(self):  # 图形路径包围框稍微越过双栏最后一行。
+        caption = block("Figure 1. Graph", 50, 460, 500)  # 通栏图注。
+        body = [block("Long prose in this column continues on another page. " * 4, x, 90, 225, 120) for x in (50, 320)]  # 两栏末行齐平。
+        plot = Box(55, 204, 530, 450)  # 路径边界与末行少量重叠。
+        self.assertGreater(regions(body + [caption], paths=[plot])[0][1].y0, 210)  # 排除两栏末行。
+        self.assertLess(regions(body + [caption], images=[plot])[0][1].y0, 204)  # 位图本身有像素时不盲切。
+
+    def test_footnote_inside_side_border(self):  # 多行表脚可能被拆成若干长段。
+        cap = block("Table 1. Results", 55, 90, 180)  # 单栏表格。
+        rules = [Box(55, y, 290, y + 1) for y in (108, 135, 205)]  # 表格横线。
+        edge = Box(52, 86, 53, 270)  # 表格侧边框延伸到注释底部。
+        note = block("The values are listed separately for each group. " * 4, 55, 213, 235, 56)  # 无固定前缀。
+        body = block("A separate paragraph follows the table. " * 4, 50, 285, 240, 80)  # 表后正文。
+        crop = regions([cap, note, body], paths=rules + [edge])[0][1]  # 有边框证据才可扩展。
+        self.assertTrue(269 <= crop.y1 < 285)  # 表脚保留，正文不入框。
+        self.assertLess(regions([cap, note, body], paths=rules)[0][1].y1, 213)  # 无边框时不能吞入普通正文。
 
     def test_form_transform_and_caption_style(self):
         # Place a translated form, then two similar prefixes in different type sizes.

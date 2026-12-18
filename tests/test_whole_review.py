@@ -46,6 +46,30 @@ class WholeReview(unittest.TestCase):  # 只测试整图。
         self.assertEqual(figures[0]["inner_text"], label.text)  # 只接管插图页内文字。
         self.assertTrue(excluded[1][0].contains(label) and excluded[2][0].contains(self.cap))  # 分页排除。
 
+    def test_continuation_requires_previous_table_and_cells(self):  # 前表和续表都需要可靠证据。
+        rules = [Box(50, y, 550, y + 1) for y in (75, 100, 200)]  # 两页都有横线。
+        for title in ("Table 1. cont.", "Table 1 (continued)"):  # 缩写和完整形式。
+            captions = [line(1, "Table 1. Measurements", 55), line(2, title, 55)]  # 前后同编号。
+            row = [line(2, "Sample", 120, 50, 120), line(2, "Value", 120, 300, 120)]  # 两列文字。
+            figures, _, issues = self.render(captions + row, rules, rules)  # 满足条件时配对。
+            self.assertFalse(issues)  # 无重复编号提示。
+            self.assertEqual(figures[1]["continued_from"], figures[0]["id"])  # 保留关联。
+            self.assertNotEqual(figures[0]["image"], figures[1]["image"])  # 不覆盖首页。
+            for blocks in (captions, captions[1:] + row):  # 缺表内文字或缺前表。
+                figures, _, issues = self.render(blocks, rules, rules)  # 证据不足不能伪配。
+                self.assertFalse(any(f["page"] == 2 for f in figures))  # 不生成续页图片。
+                self.assertTrue(any(i.get("reason") == "continuation" and i["page"] == 2 for i in issues))  # 保留续页核对入口。
+
+    def test_external_caption_never_borrows_a_plot(self):  # 外链说明可能和公式或上页图同栏。
+        blocks = [line(2, "Figure S1. Supporting image", 82), line(2, "Available at: https://example.org/download", 94)]  # 附件地址紧邻补充图号。
+        for marks in ([], [Box(60, 38, 540, 76)]):  # 纯文字页以及公式框靠近图注的情形。
+            figures, excluded, issues = self.render(blocks, [self.plot], marks)  # 上页也有未认领图。
+            self.assertFalse(figures or any(excluded.values()))  # 不裁公式，不删除正文。
+            notice = next(i for i in issues if i["type"] == "unmatched_caption")  # 原页入口仍可用。
+            self.assertEqual(notice["page"], 2)  # 定位到真实说明页。
+            self.assertEqual(notice["reason"], "external")  # 明确提示外部附件。
+            self.assertIn("example.org", notice["caption"])  # 附件说明没有丢失。
+
     def test_next_page_rules(self):  # 页尾表题对应下页纯横线表格。
         blocks = [line(1, "Table 1. Outcomes", 730), line(2, "Group", 60), line(2, "Treatment", 105)]  # 表题、列头、数据。
         rules = [Box(50, y, 550, y + 0.5) for y in (50, 80, 210)]  # 明确上下边界。
