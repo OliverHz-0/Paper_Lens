@@ -1,7 +1,6 @@
 """Deterministic PDF parser: layout-aware slicing, paragraph screenshots, figures, references & links.
 
-Uses Poppler (`pdftotext -bbox-layout` and `pdftoppm`) + Pillow so it runs reliably
-across Python versions without fragile native bindings.
+Uses Poppler for text and page previews, PDFium for figures and tables.
 """
 
 from __future__ import annotations
@@ -15,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
+
+from .figures import CAPTION_RE, _match_caption as _match_caption, extract_figures, link_mentions
 
 NS = {"x": "http://www.w3.org/1999/xhtml"}
 
@@ -49,71 +50,9 @@ SECTION_PATTERNS = [
     ("references", re.compile(r"^(?:■\s*)?(?:REFERENCES?|BIBLIOGRAPHY)\b", re.I)),
 ]
 
-CAPTION_RE = re.compile(
-    r"^(?:(Extended\s+Data|Supplementary)\s+)?"
-    r"(Figure|Fig\.?|Table|Scheme|Chart|图|表)\s*"
-    r"(S?\d+)\s*"
-    r"([.:|│¦—–\-]|(?=\s+[A-Z\u4e00-\u9fff]))\s*",
-    re.I,
-)
-_PROSE_AFTER_FIG_RE = re.compile(
-    r"^(?:shows?|illustrates?|presents?|demonstrates?|compares?|summarizes?|depicts?|indicates?|lists?|reports?|reveals?|confirms?|provides?|highlights?|is|are|was|were|can|also|further|however|moreover|furthermore)\b",
-    re.I,
-)
 URL_RE = re.compile(r"https?://[^\s\)\],;\"'<>]+", re.I)
 GITHUB_RE = re.compile(r"https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", re.I)
 DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)\b")
-
-
-def _match_caption(text: str) -> dict[str, str] | None:
-    """Match a genuine Figure/Table/Scheme caption across ACS, Nature (|), Cell, Science, IEEE, arXiv & CN layouts."""
-    s = (text or "").strip()
-    m = CAPTION_RE.match(s)
-    if not m:
-        return None
-    qual = (m.group(1) or "").strip()
-    raw_kind = m.group(2).strip()
-    num = m.group(3).strip()
-    sep = (m.group(4) or "").strip()
-    rest = s[m.end() :].strip()
-
-    # Reject empty captions or prose sentences referencing a figure without caption separator
-    if len(rest) < 6:
-        return None
-    if not sep and _PROSE_AFTER_FIG_RE.match(rest):
-        return None
-    # Reject body prose like "Fig. 2. However, ..." or "Figure 1. As shown above..."
-    if sep == "." and re.match(r"^(?:However|Moreover|Furthermore|In\s+addition|As\s+shown|Notably)\b", rest, re.I):
-        return None
-
-    low = raw_kind.lower()
-    is_table = ("table" in low) or (low == "表")
-    is_ext = "extended" in qual.lower()
-    is_supp = ("supplementary" in qual.lower()) or num.upper().startswith("S")
-
-    if is_table:
-        prefix = "table-s" if (is_supp and not num.upper().startswith("S")) else "table"
-        label_base = "Table"
-    elif is_ext:
-        prefix = "ext-fig"
-        label_base = "Extended Data Fig."
-    elif is_supp and not num.upper().startswith("S"):
-        prefix = "fig-s"
-        label_base = "Supplementary Fig."
-    elif "scheme" in low:
-        prefix = "scheme"
-        label_base = "Scheme"
-    else:
-        prefix = "fig"
-        label_base = "Figure"
-
-    fig_id = f"{prefix}-{num.lower()}"
-    return {
-        "id": fig_id,
-        "kind": "table" if is_table else "figure",
-        "label": f"{label_base} {num}",
-        "num": num,
-    }
 
 
 @dataclass
@@ -191,7 +130,7 @@ def _sanitize_poppler_xml(xml_str: str) -> str:
 def parse_bbox_xml(pdf_path: Path) -> tuple[list[dict[str, Any]], list[RawBlock]]:
     """Extract all text blocks with exact coordinates via `pdftotext -bbox-layout`."""
     res = subprocess.run(
-        ["pdftotext", "-bbox-layout", str(pdf_path), "-"],
+        ["pdftotext", "-bbox-layout", "-cropbox", str(pdf_path), "-"],
         capture_output=True,
         text=True,
         errors="replace",
@@ -253,7 +192,7 @@ def render_pages(pdf_path: Path, pages_dir: Path, dpi: int = 180) -> dict[int, P
     pages_dir.mkdir(parents=True, exist_ok=True)
     prefix = pages_dir / "page"
     subprocess.run(
-        ["pdftoppm", "-png", "-r", str(dpi), str(pdf_path), str(prefix)],
+        ["pdftoppm", "-cropbox", "-png", "-r", str(dpi), str(pdf_path), str(prefix)],
         check=True,
     )
     rendered: dict[int, Path] = {}
@@ -688,7 +627,6 @@ def ingest_pdf(pdf_path: Path, paper_dir: Path, paper_id: str) -> dict[str, Any]
 
     pages_meta, raw_blocks = parse_bbox_xml(target_pdf)
     rendered_pages = render_pages(target_pdf, pages_dir, dpi=180)
-    page_dims = {p["page"]: (p["width"], p["height"]) for p in pages_meta}
 
     # 1. Extract title & authors from Page 1 top blocks
     p1_blocks = [b for b in raw_blocks if b.page == 1 and not _is_margin_noise(b)]
@@ -710,198 +648,10 @@ def ingest_pdf(pdf_path: Path, paper_dir: Path, paper_id: str) -> dict[str, Any]
         if author_cands:
             authors_text = " ".join(b.text for b in sorted(author_cands, key=lambda x: x.y0))
 
-    # 2. Identify Figures & Tables across all pages (supports ACS, Nature `|`, 2-col split captions, stacked figs & 1-col tables)
-    figures: list[dict[str, Any]] = []
-    figure_regions_by_page: dict[int, list[tuple[float, float, float, float]]] = {}
-    _TABLE_FOOTNOTE_RE = re.compile(
-        r"^(?:[a-f][A-Z=]|(?:Note|Notes|Abbreviations|Source\s+data)\b|Sn\s+sensitivity\b|R\s+Pearson\b|\*|†|‡)"
+    # 2. Keep caption blocks separate from the graphic so only the latter is rendered.
+    figures, figure_regions_by_page, figure_issues = extract_figures(
+        target_pdf, pages_meta, raw_blocks, figs_dir
     )
-
-    for p_info in pages_meta:
-        p = p_info["page"]
-        pw, ph = p_info["width"], p_info["height"]
-        p_blocks = [b for b in raw_blocks if b.page == p and not _is_margin_noise(b)]
-
-        # Find caption blocks sorted top-to-bottom, left-to-right
-        caption_hits: list[tuple[RawBlock, dict[str, str]]] = []
-        for b in sorted(p_blocks, key=lambda item: (round(item.y0 / 6), item.x0)):
-            info = _match_caption(b.text)
-            if info:
-                caption_hits.append((b, info))
-
-        page_boxes: list[tuple[float, float, float, float]] = []
-        consumed_caption_siblings: set[int] = set()
-
-        for b, info in caption_hits:
-            fig_id = info["id"]
-            if any(f["id"] == fig_id for f in figures):
-                continue
-
-            # Detect Nature-style 2-column split figure caption (right-column sibling at same y0)
-            cap_text = b.text
-            cap_x0, cap_y0, cap_x1, cap_y1 = b.x0, b.y0, b.x1, b.y1
-            if info["kind"] == "figure" and b.x1 < pw * 0.54:
-                for idx_ob, ob in enumerate(p_blocks):
-                    if ob is b or idx_ob in consumed_caption_siblings:
-                        continue
-                    if (
-                        abs(ob.y0 - b.y0) < 12.0
-                        and ob.x0 > b.x1 - 5
-                        and ob.x0 > pw * 0.48
-                        and not _match_caption(ob.text)
-                    ):
-                        cap_text = f"{cap_text} {ob.text}"
-                        cap_x1 = max(cap_x1, ob.x1)
-                        cap_y1 = max(cap_y1, ob.y1)
-                        consumed_caption_siblings.add(idx_ob)
-                        break
-
-            # Determine if caption sits strictly inside left or right column
-            in_left_col = cap_x1 < pw * 0.53
-            in_right_col = cap_x0 > pw * 0.47
-            is_narrow_cap = in_left_col or in_right_col
-
-            if info["kind"] == "table":
-                # Decide single-column vs full-width table
-                single_col_table = False
-                if is_narrow_cap:
-                    # Check if opposite column right below caption has dense narrative text or another caption
-                    opp_has_prose = any(
-                        (
-                            (ob.x0 > pw * 0.48 if in_left_col else ob.x1 < pw * 0.52)
-                            and ob.y1 > cap_y0
-                            and ob.y0 < cap_y1 + 140
-                            and (len(ob.text) > 160 or _match_caption(ob.text))
-                        )
-                        for ob in p_blocks
-                        if ob is not b
-                    )
-                    # Or if caption explicitly spans only one column and no full-width block exists right beneath
-                    below_full_width = any(
-                        ob.y0 >= cap_y1 - 2
-                        and ob.y0 <= cap_y1 + 90
-                        and _detect_column(ob) == 0
-                        and not _match_caption(ob.text)
-                        for ob in p_blocks
-                    )
-                    single_col_table = opp_has_prose or not below_full_width
-
-                if single_col_table and in_left_col:
-                    x0 = min(cap_x0, pw * 0.05)
-                    x1 = max(cap_x1, pw * 0.50)
-                elif single_col_table and in_right_col:
-                    x0 = min(cap_x0, pw * 0.50)
-                    x1 = max(cap_x1, pw * 0.95)
-                else:
-                    x0 = min(cap_x0, pw * 0.05)
-                    x1 = max(cap_x1, pw * 0.95)
-
-                y0 = max(ph * 0.045, cap_y0 - 4)
-                table_bottom = cap_y1 + 18
-
-                # Next caption below inside overlapping horizontal band acts as hard lower bound
-                next_cap_y0 = ph * 0.94
-                for ob_cap, _ in caption_hits:
-                    if ob_cap is b or ob_cap.y0 <= cap_y1:
-                        continue
-                    if ob_cap.x1 > x0 + 10 and ob_cap.x0 < x1 - 10:
-                        next_cap_y0 = min(next_cap_y0, ob_cap.y0 - 6)
-
-                col_blocks_below = sorted(
-                    (
-                        ob
-                        for ob in p_blocks
-                        if ob is not b
-                        and ob.y0 >= cap_y1 - 2
-                        and ob.y0 < next_cap_y0
-                        and ob.x1 > x0 + 8
-                        and ob.x0 < x1 - 8
-                    ),
-                    key=lambda item: item.y0,
-                )
-                prev_y1 = cap_y1
-                for ob in col_blocks_below:
-                    if _match_caption(ob.text):
-                        break
-                    is_fn = bool(_TABLE_FOOTNOTE_RE.match(ob.text.strip()))
-                    # Stop at narrative prose paragraph starting below the table
-                    if len(ob.text) > 220 and not is_fn and (ob.y0 - prev_y1) > 10:
-                        break
-                    # Stop if there's a big whitespace break after table rows/footnotes
-                    if table_bottom > cap_y1 + 40 and (ob.y0 - prev_y1) > 36 and not is_fn:
-                        break
-                    table_bottom = max(table_bottom, ob.y1)
-                    prev_y1 = max(prev_y1, ob.y1)
-                    if is_fn and ob.y0 > cap_y1 + 45:
-                        # Table footnote usually marks the exact bottom of the table
-                        break
-
-                y1 = min(next_cap_y0, ph * 0.95, table_bottom + 6)
-            else:
-                # Figure graphic is typically ABOVE its caption
-                single_col_fig = False
-                if is_narrow_cap:
-                    # Single-column figure only if the opposite column directly above caption holds dense narrative prose
-                    opp_prose_above = any(
-                        (
-                            (ob.x0 > pw * 0.48 if in_left_col else ob.x1 < pw * 0.52)
-                            and ob.y1 > cap_y0 - 180
-                            and ob.y0 < cap_y0 - 10
-                            and len(ob.text) > 180
-                            and not _match_caption(ob.text)
-                        )
-                        for ob in p_blocks
-                    )
-                    single_col_fig = opp_prose_above
-
-                if single_col_fig and in_left_col:
-                    x0 = min(cap_x0, pw * 0.05)
-                    x1 = max(cap_x1, pw * 0.50)
-                elif single_col_fig and in_right_col:
-                    x0 = min(cap_x0, pw * 0.50)
-                    x1 = max(cap_x1, pw * 0.95)
-                else:
-                    x0 = min(cap_x0, pw * 0.05)
-                    x1 = max(cap_x1, pw * 0.95)
-
-                y1 = min(ph * 0.96, cap_y1 + 5)
-                y0 = ph * 0.055  # top content margin
-
-                # Clamp below any previously extracted figure/table box on the same page in overlapping X span
-                for px0, py0, px1, py1 in page_boxes:
-                    if py1 < cap_y0 - 20 and px1 > x0 + 15 and px0 < x1 - 15:
-                        y0 = max(y0, py1 + 6)
-
-                # Clamp below any narrative prose paragraph clearly above the figure graphic
-                for ob in p_blocks:
-                    if ob is b:
-                        continue
-                    if (
-                        ob.y1 < cap_y0 - 80
-                        and ob.x1 > x0 + 12
-                        and ob.x0 < x1 - 12
-                        and len(ob.text) > 180
-                        and not _match_caption(ob.text)
-                    ):
-                        y0 = max(y0, ob.y1 + 6)
-
-            box = (x0, y0, x1, y1)
-            page_boxes.append(box)
-            figure_regions_by_page.setdefault(p, []).append(box)
-            out_img = figs_dir / f"{fig_id}.png"
-            _crop_pdf_box(rendered_pages[p], pw, ph, box, out_img, pad=6)
-
-            figures.append(
-                {
-                    "id": fig_id,
-                    "label": info["label"],
-                    "kind": info["kind"],
-                    "page": p,
-                    "caption": cap_text,
-                    "image": f"assets/figures/{fig_id}.png",
-                    "bbox": list(box),
-                }
-            )
 
     # 3. Extract body slices in true reading order (Page -> Full-width top -> Left col -> Right col)
     slices: list[dict[str, Any]] = []
@@ -938,7 +688,7 @@ def ingest_pdf(pdf_path: Path, paper_dir: Path, paper_id: str) -> dict[str, Any]
             cy = (b.y0 + b.y1) / 2.0
             cx = (b.x0 + b.x1) / 2.0
             inside_fig = any(
-                (fx0 - 5 <= cx <= fx1 + 5 and fy0 - 5 <= cy <= fy1 + 5)
+                (fx0 <= cx <= fx1 and fy0 <= cy <= fy1)
                 for (fx0, fy0, fx1, fy1) in fig_boxes
             )
             if inside_fig:
@@ -989,7 +739,6 @@ def ingest_pdf(pdf_path: Path, paper_dir: Path, paper_id: str) -> dict[str, Any]
                         "image": f"assets/slices/{sid}.png",
                         "bbox": [ax0, ay0, ax1, ay1],
                         "refs": _extract_citation_numbers(abstract_text),
-                        "linked_figures": [],
                     }
                 )
             body_blocks = rest
@@ -1065,23 +814,6 @@ def ingest_pdf(pdf_path: Path, paper_dir: Path, paper_id: str) -> dict[str, Any]
                 if len(txt) < 45:
                     continue
 
-                # Check figure/table mentions in this paragraph (excluding Supplementary Figures/Tables unless detected)
-                linked_figs: list[str] = []
-                for fm in re.finditer(r"(?<!Supplementary\s)\b(Extended\s+Data\s+Fig\.?|Figure|Fig\.?|Table|Scheme)\s*(S?\d+)", txt, re.I):
-                    raw_k = fm.group(1).lower()
-                    fnum = fm.group(2).lower()
-                    if "table" in raw_k:
-                        prefix = "table"
-                    elif "extended" in raw_k:
-                        prefix = "ext-fig"
-                    elif "scheme" in raw_k:
-                        prefix = "scheme"
-                    else:
-                        prefix = "fig"
-                    fid = f"{prefix}-{fnum}"
-                    if fid not in linked_figs and any(f["id"] == fid for f in figures):
-                        linked_figs.append(fid)
-
                 slice_counter += 1
                 sid = f"S{slice_counter:02d}"
                 img_path = slices_dir / f"{sid}.png"
@@ -1107,10 +839,10 @@ def ingest_pdf(pdf_path: Path, paper_dir: Path, paper_id: str) -> dict[str, Any]
                         "image": f"assets/slices/{sid}.png",
                         "bbox": list(box),
                         "refs": _extract_citation_numbers(txt),
-                        "linked_figures": linked_figs,
                     }
                 )
 
+    link_mentions(slices, figures)
     references = _extract_references_from_lines(ref_lines)
     valid_ref_nums = {r["number"] for r in references}
     if valid_ref_nums:
@@ -1151,6 +883,7 @@ def ingest_pdf(pdf_path: Path, paper_dir: Path, paper_id: str) -> dict[str, Any]
         "reference_count": len(references),
         "slices": slices,
         "figures": figures,
+        "figure_issues": figure_issues,
         "references": references,
         "discovered_resources": discovered_resources,
     }

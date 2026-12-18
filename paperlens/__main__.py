@@ -66,6 +66,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         pid = args.paper_id or _slugify(pdf_path.name)
         pdir = DATA_DIR / pid
+        if pdir.exists():
+            parser.error("论文 ID 已存在，请指定新的 --paper-id 以保留原有数据。")
         print(f"[1/3] 正在解析 PDF 版面、生成逐段截图与提取图表 -> {pdir}")
         manifest = ingest_pdf(pdf_path, pdir, pid)
         print(

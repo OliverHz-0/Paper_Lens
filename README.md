@@ -48,7 +48,7 @@
 
 ### 第 1 步：安装系统前置依赖（Python + Poppler）
 
-PaperLens 使用 **Poppler**（`pdftotext` / `pdftoppm` / `pdfinfo`）进行双栏 PDF 坐标解析与高清切图，请按你的操作系统安装：
+PaperLens 使用 **Poppler**（`pdftotext` / `pdftoppm` / `pdfinfo`）进行双栏文字解析和页面渲染，用 **pypdfium2** 直接裁切 300 dpi 图表，请按你的操作系统安装：
 
 #### macOS
 ```bash
@@ -247,3 +247,11 @@ Paper_Lens/
 ├── requirements.txt           # Python 依赖清单
 └── .gitignore                 # 自动忽略本地 data/ 论文文件与缓存
 ```
+
+### 图表定位与子图阅读
+
+新导入的论文会在本地匹配 PDF 位图、矢量路径、表格横线和图注。图注以文字显示，搜索也会匹配图表内可提取的文字。点击英文段落中的 `Fig. 2b`、`Figure 2(b)` 或 `Fig. 2b,c` 可跳到整图并高亮识别到的子图。若有缺号或未配对内容，逐段精读上方会提示核对。没有可用图形证据时会尝试按文字留白裁切。纯扫描页没有 OCR，图注或子图可能无法识别。
+
+旧版论文可直接打开，不会自动重切。要对照新版效果，请将 PDF 作为新论文导入或指定新的 `--paper-id`。原有 `image`、`caption` 和 `linked_figures` 保持兼容。新增 `inner_text`、`panels`、`figure_mentions` 和 `figure_issues` 均为可选字段，图表与子图的 `bbox` 使用页面左上角为原点的 PDF 点坐标。
+
+图形对象遍历、区域聚类和图注配对思路参考 [PaperForge-ocr](https://github.com/LLLin000/PaperForge-ocr)（Apache-2.0）。无需另外安装 OCR 服务或模型。
