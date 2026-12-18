@@ -16,6 +16,7 @@ from typing import Any
 from PIL import Image
 
 from .figures import CAPTION_RE, _match_caption as _match_caption, extract_figures, link_mentions
+from .figures import Box, detached_line  # 图边独立短句须保留在阅读顺序中。
 
 NS = {"x": "http://www.w3.org/1999/xhtml"}
 
@@ -811,7 +812,9 @@ def ingest_pdf(pdf_path: Path, paper_dir: Path, paper_id: str) -> dict[str, Any]
                         continue
 
                 # Skip pure tiny symbols, isolated formula lines, or lone section markers
-                if len(txt) < 45:
+                if len(txt) < 45 and not (  # 通常忽略孤立短符号，保留与图相邻的完整句尾。
+                    txt == blk_txt and any(f["page"] == p and f["kind"] == "figure" and detached_line(blk, Box(*f["bbox"]), 3) for f in figures)  # 仅还原整图留白后判断近邻短句。
+                ):  # 沿用原有短段过滤。
                     continue
 
                 slice_counter += 1

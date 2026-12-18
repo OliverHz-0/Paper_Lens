@@ -1,6 +1,7 @@
 import { createStudioController } from "/studio.js";
 import { createCompareController } from "/compare.js";
 import { createWetlabController } from "/wetlab.js";
+import { openReview } from "/figure-review.js"; // 按需打开整图调框工具。
 
 const state = {
   papers: [],
@@ -781,6 +782,8 @@ function renderFigureReadingCard(fig, note) {
           <strong style="font-size:16px">${esc(note.title_zh || fig.label)}</strong>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="jump-pill" data-review="${esc(fig.id)}">原页对照与调框</button> <!-- 单独预览整图。 -->
+          <a class="jump-pill" href="${assetUrl(fig.image)}" download>下载原裁图</a> <!-- 保留既有裁图的原始分辨率。 -->
           ${relSlices.map((sid) => `<button class="jump-pill" data-jump-slice="${esc(sid)}">${esc(sid)}</button>`).join("")}
         </div>
       </div>
@@ -791,7 +794,7 @@ function renderFigureReadingCard(fig, note) {
           </div>
         </div>
         <div class="panel-description" aria-live="polite"></div>
-        <div class="cap-en">${esc(fig.caption)}</div>
+        <div class="cap-en">${fig.caption_page ? `图注见 P${Number(fig.caption_page)} · ` : ""}${esc(fig.caption)}</div> <!-- 明示跨页来源。 -->
 
         <div class="fig-reading-grid">
           ${note.plain_summary && !fig.caption.startsWith(note.plain_summary)
@@ -860,10 +863,26 @@ function renderSlices() {
   $("#figureNotice").textContent = issues.length
     ? "图表核对 · " + issues.map((i) => {
         if (i.type === "missing_number") return `缺少 ${i.label}`;
-        if (i.type === "unmatched_caption") return `P${i.page} ${i.label} 未匹配图像`;
+        if (i.reason === "external") return `P${i.page} ${i.label} 外部附件待核对`; // 提醒说明文字指向原文外部。
+        if (i.reason === "continuation") return `P${i.page} ${i.label} 续表待核对`; // 不把存疑续页显示成已识别表格。
+        if (i.type === "unmatched_caption") return `P${i.page} ${i.label} 未匹配图像`; // 兼容未标原因的历史提示。
         return `P${i.page} 未匹配图注`;
       }).filter((v, i, all) => all.indexOf(v) === i).join(" · ")
     : "";
+
+  const reviewPages = new Set(); // 同页多块未配对区域共用一个原页入口。
+  for (const issue of issues) { // 未生成裁图时仍可从核对提示进入原页。
+    const region = issue.type === "unmatched_region"; // 无图注的区域没有卡片。
+    if (!region && issue.type !== "unmatched_caption") continue; // 编号缺失没有确定页码。
+    if (region && reviewPages.has(issue.page)) continue; // 不重复添加同页入口。
+    if (region) reviewPages.add(issue.page); // 使用本页第一处待核对框。
+    const target = region ? { ...issue, label: "未配对区域" } : issue; // 给无编号区域提供标题。
+    const button = document.createElement("button"); // 只使用文本和受控参数。
+    button.className = "jump-pill"; // 沿用跳转按钮样式。
+    button.textContent = `核对 P${issue.page} ${target.label}`; // 标明待核对页码和编号。
+    button.onclick = () => openReview(state.currentPaperId, m.page_count, target); // 从图注或未配对区域开始选择。
+    $("#figureNotice").append(button); // 放在原核对提示之后。
+  } // 不改变已有配对结果。
 
   const matchedFigs = figures.filter((f) => {
     if (!q) return true;
@@ -1653,6 +1672,12 @@ function bindEvents() {
       jumpToDimension(dimJump.dataset.jumpDim);
       return;
     }
+    const review = e.target.closest("[data-review]"); // 接收整图卡片上的调框操作。
+    if (review) { // 使用当前清单，兼容旧的图表记录。
+      const m = state.bundle.manifest; // 页码和边界从同一篇论文读取。
+      openReview(state.currentPaperId, m.page_count, m.figures.find((f) => f.id === review.dataset.review)); // 打开只读预览。
+      return; // 不触发原有图片放大逻辑。
+    } // 未选择调框时保留原有交互。
     const zoomImg = e.target.closest("img.zoomable");
     if (zoomImg) {
       $("#lightboxImg").src = zoomImg.src;

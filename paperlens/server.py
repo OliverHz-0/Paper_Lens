@@ -28,6 +28,7 @@ from .comparator import (
 )
 from .exporter import export_markdown
 from .llm_analyzer import build_structural_fallback, find_agy_binary, run_llm_deep_analysis, test_llm_connection
+from .figures import review_png  # 整图核对只读渲染。
 from .pdf_parser import ingest_pdf
 from .ppt_master_bridge import (
     get_ppt_master_pptx_bytes,
@@ -685,6 +686,31 @@ class PaperLensHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json({"error": f"Invalid JSON: {exc}"}, status=400)
             return
+
+        preview = re.fullmatch(r"/api/papers/([a-zA-Z0-9_-]+)/figure-preview", path)  # 仅接受库内论文编号。
+        if preview:  # 调框与下载共用只读接口。
+            source = DATA_DIR / preview[1] / "source.pdf"  # 不接受外部文件路径。
+            if not source.is_file():  # 无源文件时仍可查看历史裁图。
+                self._send_json({"error": "找不到论文原件"}, status=404)  # 返回可读提示。
+                return  # 结束缺失文件请求。
+            try:  # 页面范围与坐标由渲染层验证。
+                if not isinstance(payload, dict):  # 只接受对象参数。
+                    raise ValueError("预览参数无效")  # 不解析字符串或数组。
+                png, size = review_png(source, payload.get("page"), payload.get("bbox"))  # 按请求生成原页或选区。
+            except ValueError as exc:  # 处理无效页码和选区。
+                self._send_json({"error": str(exc)}, status=400)  # 前端保留上一次有效框。
+                return  # 不继续输出图片。
+            except (OSError, RuntimeError):  # 源 PDF 无法渲染时保留原件。
+                self._send_json({"error": "原页渲染失败"}, status=422)  # 不暴露本机路径。
+                return  # 结束本次预览。
+            self.send_response(200)  # 直接返回二进制图片。
+            self.send_header("Content-Type", "image/png")  # 供预览和本地下载复用。
+            self.send_header("Content-Length", str(len(png)))  # 明确响应长度。
+            self.send_header("Cache-Control", "no-store")  # 不缓存论文图像。
+            self.send_header("X-Page-Size", json.dumps(size))  # 传递未舍入的页面点尺寸。
+            self.end_headers()  # 完成响应头。
+            self.wfile.write(png)  # 不创建服务器临时文件。
+            return  # 避免继续分派。
 
         if path == "/api/config":
             save_config(payload)
