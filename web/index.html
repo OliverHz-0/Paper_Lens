@@ -402,6 +402,30 @@
     <div id="presentNotesBar" class="present-notes-bar hidden"></div>
   </div>
 
+  <dialog id="figureReview" aria-labelledby="reviewTitle"> <!-- 原页核对使用原生模态框。 -->
+    <header class="review-row"> <!-- 标题和关闭入口。 -->
+      <strong id="reviewTitle"></strong> <!-- 显示图号与图注页。 -->
+      <button id="reviewClose" class="btn btn-secondary btn-sm">关闭</button> <!-- 关闭不保存任何更改。 -->
+    </header> <!-- 标题栏结束。 -->
+    <div class="review-columns"> <!-- 并排核对源页和选区。 -->
+      <section> <!-- 原页操作区。 -->
+        <div class="review-row"><label>原文第 <select id="reviewPage"></select> 页</label><span>在原页拖出新框</span></div> <!-- 可切换到相邻页。 -->
+        <canvas id="reviewSource" aria-label="原页和当前选区"></canvas> <!-- 绘制原页与边界。 -->
+      </section> <!-- 原页操作区结束。 -->
+      <section> <!-- 高清预览区。 -->
+        <div class="review-row"><strong>选区预览 · 300 dpi</strong><button id="reviewZoom" class="jump-pill">原始像素</button></div> <!-- 切换像素级预览。 -->
+        <div class="review-preview"><img id="reviewImage" alt="整图高清预览" /></div> <!-- 原始大小可滚动查看。 -->
+        <div id="reviewEdges"></div> <!-- 四条边按 PDF 点微调。 -->
+        <div class="review-row"> <!-- 撤销与独立导出。 -->
+          <button id="reviewUndo" class="btn btn-secondary btn-sm">撤销</button> <!-- 返回上一步。 -->
+          <button id="reviewReset" class="btn btn-secondary btn-sm">恢复自动框</button> <!-- 还原初始选区。 -->
+          <button id="reviewSave" class="btn btn-primary btn-sm">另存高清 PNG</button> <!-- 仅下载独立文件。 -->
+        </div> <!-- 操作栏结束。 -->
+        <p id="reviewStatus" role="status"></p> <!-- 提示选区大小及异常。 -->
+      </section> <!-- 预览区结束。 -->
+    </div> <!-- 对照区结束。 -->
+  </dialog> <!-- 原页核对结束。 -->
+
   <!-- Full-Screen Image Lightbox -->
   <div id="lightbox" class="lightbox hidden">
     <button id="lightboxClose" class="lightbox-close">关闭</button>

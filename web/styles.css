@@ -5001,3 +5001,18 @@ textarea:focus {
   background: var(--bg);
   font-size: 14px;
 }
+
+#figureReview { width: min(1080px, 96vw); max-height: 94vh; padding: 18px; border: 1px solid var(--border); border-radius: 14px; color: var(--text); background: var(--surface); } /* 沿用阅读器卡片外观。 */
+#figureReview::backdrop { background: rgba(15, 15, 15, .48); } /* 弱化对照窗口外的内容。 */
+.review-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; } /* 小屏允许按钮换行。 */
+.review-columns { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; border-top: 1px solid var(--border); padding-top: 14px; font-size: 14px; } /* 同时显示原页与高清图。 */
+.review-columns section { min-width: 0; } /* 避免大图撑开网格。 */
+#reviewSource:not([hidden]) { display: block; max-width: 100%; max-height: 70vh; margin: auto; cursor: crosshair; touch-action: none; outline: 1px solid var(--border); } /* 原页按比例显示并接受触控框选。 */
+.review-preview { display: grid; grid-template-columns: minmax(0, 1fr); height: 44vh; overflow: auto; background: var(--bg); border-radius: 8px; } /* 大图在容器内滚动。 */
+#reviewImage { margin: auto; max-height: 44vh; max-width: 100%; } /* 默认完整显示选区。 */
+#reviewImage.actual { max-width: none; max-height: none; } /* 查看真实像素。 */
+#reviewEdges { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 14px 0; } /* 四边的数值输入。 */
+#reviewEdges input, #reviewPage { border: 1px solid var(--input-border); border-radius: 6px; padding: 6px; background: var(--surface); color: var(--text); } /* 使用现有主题。 */
+#reviewEdges input { width: 100%; display: block; margin-top: 4px; } /* 边界值与标签分行。 */
+#reviewStatus, #reviewEdges { color: var(--text-muted); font-size: 13px; } /* 保持提示文字层次。 */
+@media (max-width: 760px) { .review-columns { grid-template-columns: 1fr; } } /* 窄屏改为上下对照。 */

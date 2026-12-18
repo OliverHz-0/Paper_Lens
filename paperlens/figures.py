@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass
+from io import BytesIO  # 预览与下载不落盘。
 from math import isfinite
 from threading import Lock
 from typing import NamedTuple
@@ -516,16 +517,128 @@ def locate(caps, blocks, images, paths, width, height):
         yield cap, Box(max(0, box.x0 - 3), top, min(width, box.x1 + 3), bottom), True
     for i, r in enumerate(regions):
         if i not in chosen:
-            yield None, r, False
+            axes = [s for s in separators if abs(s.y0 - r.y1) <= 3 and abs(s.x0 - r.x0) < 20 and abs(s.x1 - r.x1) < 20]  # 与图底相接的长轴不应被当作页间分隔线。
+            yield None, union([r] + axes), False  # 保留潜在跨页图的完整底边。
 
 
-def clip(page, box, path):
+def clip(page, box, path, dpi=300):  # 默认保留原始高清裁剪分辨率。
     w, h = page.get_size()
-    bitmap = page.render(scale=300 / 72, crop=(box.x0, max(0, h - box.y1), max(0, w - box.x1), box.y0))
+    bitmap = page.render(scale=dpi / 72, crop=(box.x0, max(0, h - box.y1), max(0, w - box.x1), box.y0))  # 转换为四边距。
     try:
-        bitmap.to_pil().save(path, dpi=(300, 300))
+        bitmap.to_pil().save(path, format="PNG", dpi=(dpi, dpi))  # 兼容文件和内存流。
     finally:
         bitmap.close()
+
+
+def review_png(path, page_number, box):  # 在内存中渲染原页或调整后的独立副本。
+    if type(page_number) is not int or page_number < 1:  # 拒绝布尔值、非整数和负索引。
+        raise ValueError("页码无效")  # 不允许负数绕到最后一页。
+    with _pdf_lock, pdf.PdfDocument(path) as doc:  # 与导入串行访问 PDFium。
+        if page_number > len(doc):  # 始终以源文件页数为准。
+            raise ValueError("页码超出原文范围")  # 指明页码问题。
+        page = doc[page_number - 1]  # 转换阅读器页码。
+        w, h = page.get_size()  # 与图表边界使用相同的可视坐标。
+        dpi = 110 if box is None else 300  # 整页用于调框，选区用于高清预览和导出。
+        if box is None:  # 请求整页时不采纳客户端提供的页面尺寸。
+            rect = Box(0, 0, w, h)  # 使用 PDF 的实际可视范围。
+        else:  # 调框必须提供四个有限的 PDF 点坐标。
+            if not isinstance(box, list) or len(box) != 4 or not all(type(x) in (int, float) and 0 <= x <= max(w, h) for x in box):  # 验证类型及数值。
+                raise ValueError("选区坐标无效")  # 避免非法参数传入原生库。
+            rect = Box(*box)  # 坐标顺序为左、上、右、下。
+            if rect.w < 3 or rect.h < 3 or rect.x1 > w or rect.y1 > h:  # 拒绝倒置和越界选区。
+                raise ValueError("选区越界或过小")  # 由用户在原页重新框选。
+        if rect.w * rect.h * (dpi / 72) ** 2 > 24000000 or max(w, h) > 10000:  # 限制单次内存占用。
+            raise ValueError("预览范围过大")  # 不静默降低输出清晰度。
+        output = BytesIO()  # 手动操作不写入原论文目录。
+        clip(page, rect, output, dpi)  # 与自动整图复用裁剪逻辑。
+        return output.getvalue(), (w, h)  # 前端按原始点坐标还原边界。
+
+
+def adjacent_matches(plans, blocks, sizes):  # 只补充同页分配后剩下的图注和图形。
+    proposals = {}  # 候选必须双向唯一，避免多个图注争用同一图形。
+    claimed = Counter()  # 记录每个图形被提议的次数。
+    ids = Counter(c.info["id"] for rows in plans for c, _, _ in rows if c)  # 排除重复编号及续表。
+    for i, rows in enumerate(plans):  # 页索引从零开始。
+        w, h = sizes[i]  # 使用旋转后的可视页面尺寸。
+        for k, (cap, _, matched) in enumerate(rows):  # 沿用可靠的同页配对。
+            if not cap or matched or cap.standalone or continued(cap) or ids[cap.info["id"]] != 1:  # 无完整图注时不跨页。
+                continue  # 保留原来的核对提示。
+            c = cap.box  # 使用已拼接的图注范围。
+            j = i + (1 if cap.table else -1)  # 页首图注找上页末图，页末表题找下页首表。
+            if not 0 <= j < len(plans) or (h - c.y1 if cap.table else c.y0) > h * 0.16:  # 必须贴近分页处。
+                continue  # 不尝试隔页猜测。
+            if any(b.overlap(c) > 0 and not other for other, b, _ in rows):  # 同列仍有未配对图形时有歧义。
+                continue  # 同页证据优先。
+            width, height = sizes[j]  # 相邻页纸张尺寸可能不同。
+            column = Box(c.x0 * width / w, 0, c.x1 * width / w, height)  # 按相对栏位比较。
+            nearby = []  # 先排除只部分对齐的竞争者带来的歧义。
+            for n, (other, box, _) in enumerate(plans[j]):  # 不拆走任何已匹配区域。
+                if other or box.w < width * 0.25 or not height * 0.1 <= box.h <= height * 0.83:  # 排除小标记及整页底图。
+                    continue  # 保留不可靠区域供核对。
+                if (box.y0 if cap.table else height - box.y1) > height * 0.16:  # 图形也要靠近同一分页处。
+                    continue  # 不跨越大段留白。
+                if column.overlap(box) >= 0.2 * min(column.w, box.w):  # 小部分重叠也可能属于同一组图。
+                    nearby.append((n, box))  # 先计入所有可能的同栏图形。
+                    claimed[j, n] += 1  # 反向也要求没有其他图注争用。
+            if len(nearby) != 1:  # 不能靠较强的对齐度拆散组图。
+                continue  # 由阅读者核对。
+            n, box = nearby[0]  # 再检查唯一候选是否有充分证据。
+            if column.overlap(box) < 0.72 * min(column.w, box.w):  # 要求同栏对齐。
+                continue  # 排除另一栏的图。
+            if abs(box.x0 - column.x0) > width * 0.13 and abs(box.x1 - column.x1) > width * 0.13:  # 至少一侧对齐。
+                continue  # 缩窄误配范围。
+            first = [b for b in blocks[i] if b.y0 >= c.y1] if cap.table else [b for b in blocks[i] if b.y1 <= c.y0]  # 图注至页边。
+            second = [b for b in blocks[j] if b.y0 < box.y1 + 3] if cap.table else [b for b in blocks[j] if b.y1 > box.y0 - 3]  # 图形至页边，含内部与边缘。
+            if any(c.overlap(b) > 0 and len(b.text) >= 30 for b in first):  # 图注侧不可隔着正文。
+                continue  # 不删除段落。
+            if any(box.overlap(b) > 0 and (prose(b) or CAPTION_RE.match(b.text)) for b in second):  # 防止吞入正文或相邻图注。
+                continue  # 转交人工复核。
+            if any(box.overlap(b) > 0 and len(b.text) >= 30 and (not cap.table or not box.contains(b)) for b in second):  # 仅表内允许长单元格。
+                continue  # 中间文字打断配对。
+            proposals[i, k] = (j, n)  # 保存图注到区域的映射。
+    for (i, k), (j, n) in proposals.items():  # 全局检查通过后再更新原位置。
+        if claimed[j, n] == 1:  # 反向也必须唯一。
+            cap = plans[i][k][0]  # 保留原页图注文字。
+            r = plans[j][n][1]  # 在真实图形页渲染。
+            if not cap.table:  # 仅补齐紧贴底轴的短刻度和单位。
+                ticks = [bounds(b) for b in blocks[j] if 0 <= b.y0 - r.y1 <= 8 and r.overlap(b) > 0 and len(b.text) <= 14 and b.x1 - b.x0 < r.w / 3]  # 避开宽行正文。
+                r = union([r] + ticks)  # 避免跨页时漏掉图例单位。
+            w, h = sizes[j]  # 边缘留白不能超出原页。
+            padded = Box(max(0, r.x0 - 3), max(0, r.y0 - 3), min(w, r.x1 + 3), min(h, r.y1 + 3))  # 保留边框笔画。
+            plans[j][n] = (cap, padded, True)  # 图注与图形各自在原页排除。
+            plans[i][k] = None  # 标记已处理的原始图注。
+    return [[row for row in rows if row] for rows in plans]  # 过滤已重定位的占位项。
+
+
+def ruled_page_top(paths, blocks, width, height):  # 无同页图注时，普通聚类会忽略纯横线组成的表格。
+    rules = sorted((p for p in paths if p.h < 2 and p.w >= width / 4), key=lambda p: p.y0)  # 按纵向查找长线。
+    if len(rules) < 3 or rules[0].y0 > height * 0.16:  # 至少需要顶线、表头线和底线。
+        return None  # 不凭单条页眉线定位。
+    top, header, *rest = rules  # 只接受页首边界一致的表。
+    if not 6 < header.y0 - top.y0 < 45 or any(abs(r.x0 - top.x0) > 3 or abs(r.x1 - top.x1) > 3 for r in rules):  # 排除错位线条。
+        return None  # 存疑时不跨页。
+    box = union([top, rest[-1]])  # 底线须覆盖数据区。
+    cells = [b for b in blocks if box.contains(b)]  # 横线之间还必须有真实表格文字。
+    if any(b.y1 <= header.y0 for b in cells) and any(b.y0 > header.y1 for b in cells):  # 检查表头和数据。
+        return box  # 后续仍需通过栏位、正文与唯一性检查。
+    return None  # 无文字支持时保留待核对。
+
+
+def page_plans(doc, blocks):  # 先按页定位，再对剩余图注检查相邻页。
+    captions = caption_candidates(doc, blocks)  # 沿用全篇图注样式。
+    plans, pictures, sizes = [], [], []  # 不缓存大量矢量路径。
+    for i, caps in enumerate(captions):  # 每页只走查一次图形。
+        page = doc[i]  # 在外层 PDFium 锁内操作。
+        images, paths = objects(page)  # 收集实际图形对象。
+        sizes.append(page.get_size())  # 保存页面大小用于栏位换算。
+        pictures.append(images)  # 后续裁剪沿用原图片证据。
+        plans.append(list(locate(caps, blocks[i], images, paths, *sizes[i])))  # 同页匹配先行。
+        if i and not plans[i] and any(c and c.table and not ok and c.box.y1 >= sizes[i - 1][1] * 0.84 for c, _, ok in plans[i - 1]):  # 上一页末有待核对的表题。
+            table = ruled_page_top(paths, blocks[i], *sizes[i])  # 仅在没有其他图表的页面补充横线证据。
+            if table:  # 将纯横线表格纳入同一套跨页判定。
+                plans[i].append((None, table, False))  # 不提前占用图注。
+        page.close()  # 及时释放页面对象。
+    return adjacent_matches(plans, blocks, sizes), pictures  # 跨页失败时保留原始回退结果。
 
 
 def extract_figures(path, pages, raw_blocks, directory):
@@ -545,14 +658,14 @@ def extract_figures(path, pages, raw_blocks, directory):
         group.sort(key=lambda b: (b.y0, b.x0))
     seen = set()
     with _pdf_lock, pdf.PdfDocument(path) as doc:
-        captions = caption_candidates(doc, blocks)
-        for i, (caps, group) in enumerate(zip(captions, blocks)):
-            page = doc[i]
-            images, paths = objects(page)
-            width, height = page.get_size()
-            p = i + 1
-            excluded[p] = []
-            for cap, box, matched in locate(caps, group, images, paths, width, height):
+        plans, pictures = page_plans(doc, blocks)  # 在任何裁剪或正文过滤前完成配对。
+        for i, (rows, group) in enumerate(zip(plans, blocks)):  # 按图形所在页处理。
+            page = doc[i]  # 渲染实际图形页。
+            images = pictures[i]  # 复用定位时的图片范围。
+            height = page.get_height()  # 用于原有页眉页脚过滤。
+            p = i + 1  # 清单使用一基页码。
+            excluded.setdefault(p, [])  # 避免清空跨页图注的排除范围。
+            for cap, box, matched in rows:  # 未配对项继续原有回退。
                 if cap is None:
                     if box.y1 < height * 0.12 or box.y0 > height * 0.9:
                         continue
@@ -571,15 +684,18 @@ def extract_figures(path, pages, raw_blocks, directory):
                     issues.append(dict(type="unmatched_caption", page=p, label=cap.info["label"], caption=cap.text))
                 if invalid or duplicate:
                     continue
-                extra = {}
+                caption_page = cap.parts[0].page  # 保存图注的真实页码。
+                extra = {"caption_page": caption_page} if caption_page != p else {}  # 同页清单保持原格式。
                 if fid in seen:
                     extra["continued_from"] = fid
                     fid += f"-continued-{p}"
                 seen.add(fid)
                 filename = fid + ".png"
                 clip(page, box, directory / filename)
-                inner = [b for b in group if b not in cap.parts and box.contains(b)]
-                excluded[p].extend([box] + [bounds(b) for b in cap.parts])
+                inner = [b for b in group if matched and b not in cap.parts and box.contains(b)]  # 回退框不接管正文。
+                if matched:  # 只在证据充分时过滤图内文字。
+                    excluded[p].append(box)  # 图内文字留在整图记录。
+                    excluded.setdefault(caption_page, []).extend(bounds(b) for b in cap.parts)  # 未确认的图注也保留为正文。
                 children = []
                 if not cap.table:
                     for key, rect, description in panels.detect(directory / filename, box, inner, images, cap.text):
