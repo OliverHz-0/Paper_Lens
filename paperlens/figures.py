@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass
+from hashlib import blake2s  # 只对页边小图的压缩内容计算指纹。
 from io import BytesIO  # 预览与下载不落盘。
 from math import isfinite
 from threading import Lock
@@ -59,11 +60,10 @@ def page_matrix(page):
     }[page.get_rotation()]
 
 
-def objects(page):
+def page_marks(page, kinds):  # 复用表单变换，确保页边识别和实际裁切使用同一坐标。
     view = page_matrix(page)
-    images, paths = [], []
     width, height = page.get_size()
-    for obj in page.get_objects(filter=[raw.FPDF_PAGEOBJ_PATH, raw.FPDF_PAGEOBJ_IMAGE]):
+    for obj in page.get_objects(filter=kinds):  # 预查页边时只需位图。
         matrix = pdf.PdfMatrix()
         parent = obj.container
         while parent:
@@ -78,6 +78,35 @@ def objects(page):
         box = Box(max(0, rect[0]), max(0, rect[1]), min(width, rect[2]), min(height, rect[3]))
         if box.w < 0 or box.h < 0:
             continue
+        yield obj, box  # 对象只在当前页打开时使用。
+
+
+def repeated_margins(doc):  # 同一图片还要在多页相同页边位置出现，才视作页眉或页脚。
+    candidates, counts = [], Counter()  # 按页去重，避免同页重复绘制被误判。
+    for page in doc:  # 不缓存全篇的矢量路径。
+        w, h = page.get_size()  # 用相对比例限制页边范围。
+        marks = {}  # 当前页候选及其真实边界。
+        for obj, box in page_marks(page, [raw.FPDF_PAGEOBJ_IMAGE]):  # 跳过正文路径。
+            if box.w > w / 3 or box.h > h / 10 or (box.y1 > h * 0.12 and box.y0 < h * 0.88):  # 保留大图及正文中的小图。
+                continue  # 不读取主体图片的数据。
+            try:  # 部分损坏的图片仍可由 PDFium 渲染。
+                data = obj.get_data()  # 使用原始数据，无需解码位图。
+            except pdf.PdfiumError:  # 取不到内容时不按几何相似性删除。
+                continue  # 保留图片。
+            if len(data):  # 空流缺乏辨识证据。
+                key = tuple(round(v) for v in box), blake2s(data).digest()  # 同位置不同图片仍保留。
+                marks[key] = box  # 后续按完整边界排除。
+        candidates.append(marks)  # 按原页顺序记录。
+        counts.update(marks.keys())  # 每页每个指纹最多计一次。
+        page.close()  # 及时释放原生资源。
+    return [{b for k, b in marks.items() if counts[k] >= max(2, len(doc) / 2)} for marks in candidates]  # 至少两页且覆盖半篇。
+
+
+def objects(page, margins=()):  # 在聚类之前剔除已确认的装饰图。
+    images, paths = [], []  # 保持原有返回结构。
+    for obj, box in page_marks(page, [raw.FPDF_PAGEOBJ_PATH, raw.FPDF_PAGEOBJ_IMAGE]):  # 遍历本页实际图形。
+        if obj.type == raw.FPDF_PAGEOBJ_IMAGE and box in margins:  # 同位置矢量笔画仍可属于图表。
+            continue  # 不让刊标把相邻整图的边界拉到页顶。
         (images if obj.type == raw.FPDF_PAGEOBJ_IMAGE else paths).append(box)
     return images, paths
 
@@ -245,6 +274,20 @@ def prose(b):
     return len(b.text) > 100 and b.x1 - b.x0 > 115 and len(re.findall(r"[a-z]{3,}", b.text)) >= 10
 
 
+def row_labels(block, data, rule, bands):  # 判断长文本旁边是否有独立的行标签列。
+    peers = [b for b in data if bounds(block).overlap(b) < 0 and b.x1 - b.x0 < rule.w / 4]  # 必须是互不重叠的窄列。
+    for first in peers:  # 允许另一列被拆成多块。
+        if first.y0 > block.y0 + 2 or first.y1 < block.y0:  # 必须与首行同高。
+            continue  # 不把表头误作首行标签。
+        if first.y1 >= block.y1 - 2:  # 一块文字覆盖整列。
+            return True  # 保留原有单块情形。
+        if not any(-2 <= line.y0 - block.y1 <= block.avg_line_h for line in bands):  # 仅当长列紧接一条对齐横线才跨多行拼合。
+            continue  # 两侧有零碎文字的普通段落仍可截止表格。
+        if any(abs(last.x0 - first.x0) <= 4 and last.y0 <= block.y1 and abs(last.y1 - block.y1) <= 3 for last in peers):  # 首尾行在同一列对齐。
+            return True  # 多行单元格不能作为正文截断表格。
+    return False  # 没有列结构支持，使用原有正文判据。
+
+
 def table_regions(caps, paths, blocks, height):
     """Rejoin per-cell borders and shaded rows before matching top and bottom rules."""
     if not any(c.table for c in caps):
@@ -266,6 +309,7 @@ def table_regions(caps, paths, blocks, height):
         if not first:
             continue
         stop = min([height * 0.96] + [o.box.y0 for o in caps if o.box.y0 > c.y1 and first.overlap(o.box) > 10])
+        aligned = [r for r in rows if first.y0 <= r.y0 < stop and abs(r.x0 - first.x0) < 5 and abs(r.x1 - first.x1) < 5]  # 与顶线左右端点同时对齐。
         data = sorted((b for b in blocks if first.overlap(b) > 0 and first.y0 <= b.y0 < stop), key=lambda b: b.y0)
         note_end = -100  # Footnotes may be split over multiple Poppler blocks.
         for b in data:
@@ -275,19 +319,11 @@ def table_regions(caps, paths, blocks, height):
                 prose(b)
                 and b.avg_line_h > 7
                 and b.x1 - b.x0 > first.w * 0.33
-                and not any(
-                    other.y0 <= b.y0 + 2
-                    and other.y1 >= b.y1 - 2
-                    and bounds(b).overlap(other) < 0
-                    and other.x1 - other.x0 < first.w * 0.25
-                    for other in data
-                )
+                and not row_labels(b, data, first, aligned)  # 跨多行的单元格可与独立行标签对齐。
             ):
                 stop = b.y0
                 break
-        bands = [
-            r for r in rows if first.y0 <= r.y0 < stop - 7 and abs(r.x0 - first.x0) < 5 and abs(r.x1 - first.x1) < 5
-        ]
+        bands = [r for r in aligned if r.y0 < stop - 7]  # 排除正文之后或紧贴下个标题的线。
         if not bands:
             continue
         bottom = max(r.y1 for r in bands)
@@ -452,10 +488,34 @@ def link_mentions(slices, figures):
         item["figure_mentions"] = mentions
 
 
-def locate(caps, blocks, images, paths, width, height):
+def framed_text(block, paths, caps, width, height):  # 小字号、图注和紧密包围文字的矢量框共同提供图内证据。
+    if not any(not c.table and c.box.overlap(block) > 0 and block.avg_line_h < c.parts[0].avg_line_h * 0.9 for c in caps):  # 正文字号的说明框仍阻隔图形。
+        return False  # 没有同栏图注时不改变正文判定。
+    return any(  # 避免把整页背景或跨栏底色算作框线。
+        p.w <= min(width / 2, (block.x1 - block.x0) * 1.4) and p.h < height / 2  # 宽度贴合文字且高度有限。
+        and p.x0 <= block.x0 + 2 and p.x1 >= block.x1 - 2  # 覆盖左右边。
+        and p.y0 <= block.y0 + 2 and p.y1 >= block.y1 - 2  # 覆盖上下边。
+        for p in paths  # 只采纳真实绘图对象。
+    )  # 未被包围的正文仍是聚类边界。
+
+
+def detached_line(block, box, padding=0):  # 图外左对齐的叙述句或函数调用不作为坐标标签扩入。
+    gap = max(box.y0 - block.y1, block.y0 - box.y1) + padding  # 读取已裁图时还原留白。
+    if not 4 <= gap <= 16 or abs(block.x0 - box.x0 - padding) > 6:  # 图内、贴边和居中的图例仍按原规则处理。
+        return False  # 仅处理独立的相邻行。
+    text = block.text.strip()  # 保留原始句末与代码符号。
+    if re.match(r"^[\w.]+\(.*[,=].*\)\s*;?$", text):  # 函数名紧接参数，避免误判带括号和逗号的单位。
+        return True  # 示例代码留在正文。
+    words = re.findall(r"[a-zA-Z]{3,}", text)  # 避免把少量单位字符误认作正文。
+    fragment = text[:1].islower() and len(words) >= 2 and not re.search(r"\d", text)  # 页首残句可能很短。
+    sentence = len(words) >= 5 or fragment or MENTION.search(text) is not None  # 引图句可能仅有几个词。
+    return block.avg_line_h >= 9 and text.endswith((".", ":", "?", "!")) and sentence  # 数字比例尺和短图例仍保留。
+
+
+def locate(caps, blocks, images, paths, width, height):  # 同页优先，分别识别正文与图内文字。
     assemble_columns(caps, blocks, width)
     tables = table_regions(caps, paths, blocks, height)
-    prose_boxes = [bounds(b) for b in blocks if prose(b)]
+    prose_boxes = [bounds(b) for b in blocks if prose(b) and not framed_text(b, paths, caps, width, height)]  # 防止带文本的流程图被拆成多块。
     walls = [c.box for c in caps] + tables + prose_boxes
     separators = [p for p in paths if p.h < 5 and p.w > width * 0.72]
     marks = [
@@ -501,6 +561,7 @@ def locate(caps, blocks, images, paths, width, height):
                 if b not in cap.parts
                 and not CAPTION_RE.match(b.text)
                 and not prose(b)
+                and not detached_line(b, box)  # 不将独立正文或示例代码当成图例。
                 and bounds(b).overlap(box) >= -17
                 and not any(b.y1 <= r.y1 < box.y0 and r.overlap(b) > 0 for r in separators)
                 and b.y0 <= box.y1 + 12
@@ -626,10 +687,11 @@ def ruled_page_top(paths, blocks, width, height):  # 无同页图注时，普通
 
 def page_plans(doc, blocks):  # 先按页定位，再对剩余图注检查相邻页。
     captions = caption_candidates(doc, blocks)  # 沿用全篇图注样式。
+    margins = repeated_margins(doc)  # 先核对页眉页脚的图片指纹。
     plans, pictures, sizes = [], [], []  # 不缓存大量矢量路径。
-    for i, caps in enumerate(captions):  # 每页只走查一次图形。
+    for i, caps in enumerate(captions):  # 页边预查后，每页只读取一次全部矢量路径。
         page = doc[i]  # 在外层 PDFium 锁内操作。
-        images, paths = objects(page)  # 收集实际图形对象。
+        images, paths = objects(page, margins[i])  # 收集排除重复刊标后的图形对象。
         sizes.append(page.get_size())  # 保存页面大小用于栏位换算。
         pictures.append(images)  # 后续裁剪沿用原图片证据。
         plans.append(list(locate(caps, blocks[i], images, paths, *sizes[i])))  # 同页匹配先行。

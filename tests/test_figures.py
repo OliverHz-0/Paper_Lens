@@ -2,6 +2,7 @@
 
 import unittest
 from pathlib import Path
+from shutil import which  # 仅完整导入测试需要外部 Poppler 命令。
 from tempfile import TemporaryDirectory
 
 import pypdfium2 as pdf
@@ -18,9 +19,11 @@ from paperlens.figures import (
     locate,
     objects,
     page_matrix,
+    repeated_margins,  # 验证页边图片需要跨页内容证据。
 )
 from paperlens.panels import descriptions
 from paperlens.pdf_parser import RawBlock
+from paperlens.pdf_parser import ingest_pdf  # 复核短句通过实际段落切片流程。
 
 
 def block(text, x, y, width=220, height=10, page=1):
@@ -34,6 +37,93 @@ def regions(blocks, images=(), paths=()):
 
 
 class Figures(unittest.TestCase):
+    def test_repeated_margin_identity(self):  # 重复刊标、同位置不同图和重复正文图分开判断。
+        with TemporaryDirectory() as temp, pdf.PdfDocument.new() as doc:  # 生成三张真实页面。
+            path = Path(temp) / "repeat.pdf"  # 只使用临时文件。
+            for color in ("orange", "green", "pink"):  # 页边的另一张图位置相同而内容不同。
+                page = doc.new_page(600, 800)  # 统一可视页面大小。
+                for x, y, hue in [(12, 740, "red"), (350, 740, color), (145, 680, "blue")]:  # 蓝色主图紧挨红色页眉。
+                    img = pdf.PdfImage.new(doc)  # 创建真实图片对象。
+                    bitmap = pdf.PdfBitmap.from_pil(Image.new("RGB", (14, 8), hue))  # 用颜色区分压缩数据。
+                    img.set_bitmap(bitmap)  # 嵌入本页图像。
+                    img.set_matrix(pdf.PdfMatrix(140, 0, 0, 48, x, y))  # 左下坐标转换。
+                    page.insert_obj(img)  # 每页三个位置。
+                page.gen_content()  # 固化页面内容。
+                page.close()  # 释放本页。
+            doc.save(path)  # 用重新加载的文档测试原始流。
+            with pdf.PdfDocument(path) as restored:  # 核对逐页排除情况。
+                margins = repeated_margins(restored)  # 扫描边缘。
+                self.assertEqual(margins, [{Box(12, 12, 152, 60)}] * 3)  # 只有红色图满足条件。
+                images, _ = objects(restored[0], margins[0])  # 检查聚类前的证据。
+                self.assertEqual(len(images), 2)  # 不能误删主体或其他页边小图。
+                crop = regions([block("Figure 1. View", 145, 130)], images)[0]  # 刊标与图相隔十二点。
+                self.assertGreater(crop[1].y0, 60)  # 刊标不进入自动裁图。
+
+    def test_split_row_labels(self):  # 多行长单元格与另一列多个短行共同构成表体。
+        blocks = [  # 表头和表尾使用同宽横线。
+            block("Table 1. Classification", 50, 50),  # 上方题注。
+            block("Data", 50, 75, 50),  # 表头。
+            block("First", 50, 99, 50),  # 与长段第一行对齐。
+            block("Last", 50, 159, 42),  # 与长段末行对齐。
+            block("This cell lists several methods for estimating a distribution. " * 4, 160, 99, 390, 70),  # 看似正文的表内长段。
+            block("Notes: Includes controls.", 50, 177, 410),  # 表脚保留。
+            block("The subsequent paragraph must stay outside the table. " * 4, 50, 202, 500),  # 真正的正文。
+        ]  # 表格上下界从横线取得。
+        rules = [Box(50, y, 550, y + 1) for y in (70, 95, 173)]  # 真实横线位置。
+        _, box, matched = regions(blocks, paths=rules)[0]  # 取同页候选。
+        self.assertTrue(matched and 187 <= box.y1 < 202)  # 表脚与正文分别落在框内外。
+
+    def test_text_inside_vector_frames(self):  # 小字号说明文字不能拆散相邻矢量块。
+        note = block("This long note describes each step in the calculation. " * 4, 61, 138, 134, 60)  # 多行说明。
+        note.avg_line_h = 8  # 小于图注字体。
+        caption = block("Figure 1. Workflow", 50, 330, 500, 12)  # 两组路径共享图注。
+        paths = [Box(55, 130, 200, 310), Box(214, 115, 540, 282)]  # 图内边框与右侧绘图。
+        crops = regions([caption, note], paths=paths)  # 应合成一幅整图。
+        self.assertEqual(len(crops), 1)  # 没有遗留半幅图。
+        self.assertGreaterEqual(crops[0][1].x1, 540)  # 右侧绘图完整。
+        note.avg_line_h = 13  # 改成独立的正文框，保留阻隔。
+        self.assertEqual(len(regions([caption, note], paths=paths)), 2)  # 不跨正文框合并。
+
+    def test_text_outside_chart(self):  # 残句、示例调用、整行正文和引图句必须留在图外。
+        caption = block("Figure 1. Workflow", 60, 320, 400)  # 同一图注。
+        for text in ("their reports.", "draw(x = data, by = group)", "The signal is shown in Figure 1:", "analysis, adjusting for experimental conditions."):  # 四类邻接文本。
+            with self.subTest(text=text):  # 分别定位出错的文本类型。
+                lead = block(text, 60, 78, 360)  # 左对齐且独立成行。
+                crop = regions([lead, caption], images=[Box(60, 100, 460, 305)])[0]  # 自动整图。
+                self.assertGreater(crop[1].y0, lead.y1)  # 上邻文本未被吞入。
+
+    def test_keep_scale_and_legend(self):  # 与正文间距相同的图内标注不应丢失。
+        blocks = [block("Figure 1. Scale", 60, 330, 400), block("Scale bar: 10 µm.", 60, 78, 90), block("Control", 220, 306, 65)]  # 单位和居中图例。
+        blocks.append(block("Voltage (V, mV)", 60, 308, 110))  # 括号内有逗号也可能是轴单位。
+        _, box, _ = regions(blocks, images=[Box(60, 100, 460, 298)])[0]  # 图上下均有标签。
+        self.assertLessEqual(box.y0, 78)  # 比例尺完整。
+        self.assertGreaterEqual(box.y1, 321)  # 图例、单位和留白完整。
+
+    @unittest.skipUnless(which("pdftotext") and which("pdftoppm"), "需要 Poppler 进行真实导入")  # 无外部命令时保留几何测试。
+    def test_adjacent_text_survives_ingestion(self):  # 短残句和示例代码不可被短段过滤器二次删除。
+        with TemporaryDirectory() as temp:  # 不操作真实论文库。
+            path = Path(temp) / "example.pdf"  # 合成正文、插图和图注。
+            lines = ["their reports.", "draw(x = data, by = group)"]  # 两段都不足原切片最小长度。
+            with pdf.PdfDocument.new() as doc:  # 跳过首页题名区。
+                doc.new_page(600, 800).close()  # 第一页留白。
+                for index, lead in enumerate(lines, 1):  # 每页一个图表。
+                    page = doc.new_page(600, 800)  # 生成第二、三页。
+                    for value, y in [(lead, 100), (f"Figure {index}. Sample illustration", 320)]:  # 图前写正文、图后写说明。
+                        text = pdf.raw.FPDFPageObj_NewTextObj(doc, b"Helvetica", 12)  # 字号足以判断残句。
+                        pdf.raw.FPDFText_SetText(text, (pdf.raw.FPDF_WCHAR * (len(value) + 1))(*map(ord, value)))  # 原生文字供 Poppler 提取。
+                        item = pdf.PdfObject(text)  # 包装绘图对象。
+                        item.set_matrix(pdf.PdfMatrix(e=60, f=800-y))  # 文字与整图左侧对齐。
+                        page.insert_obj(item)  # 加入页面。
+                    rect = pdf.raw.FPDFPageObj_CreateNewRect(60, 500, 400, 185)  # 文字与外框之间留出空白。
+                    pdf.raw.FPDFPath_SetDrawMode(rect, pdf.raw.FPDF_FILLMODE_WINDING, 0)  # 实际绘制矩形。
+                    page.insert_obj(pdf.PdfObject(rect))  # 用作矢量整图。
+                    page.gen_content()  # 固化页面内容。
+                    page.close()  # 及时释放页面。
+                doc.save(path)  # 供解析器读取独立原件。
+            result = ingest_pdf(path, Path(temp) / "out", "example")  # 包含段落过滤和裁图。
+            self.assertEqual([s["text"] for s in result["slices"]], lines)  # 两段均保留且顺序不变。
+            self.assertEqual([f["inner_text"] for f in result["figures"]], ["", ""])  # 未重复写入图内文字。
+
     def test_staggered_columns(self):
         blocks = [
             block("Figure 1. Overview", 50, 280, 500),
