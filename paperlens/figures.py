@@ -1,0 +1,611 @@
+"""PDF-native figure and table detection in Poppler's top-left page coordinates.
+
+Inspired by PaperForge-ocr (Apache-2.0), especially its Form XObject traversal,
+visual clustering and global caption assignment. No OCR or model required.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from dataclasses import dataclass
+from math import isfinite
+from threading import Lock
+from typing import NamedTuple
+
+import pypdfium2 as pdf
+import pypdfium2.raw as raw
+
+from . import panels
+
+
+class Box(NamedTuple):
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+
+    @property
+    def w(self):
+        return self.x1 - self.x0
+
+    @property
+    def h(self):
+        return self.y1 - self.y0
+
+    def overlap(self, other):
+        return min(self.x1, other.x1) - max(self.x0, other.x0)
+
+    def contains(self, other):
+        return self.x0 <= (other.x0 + other.x1) / 2 <= self.x1 and self.y0 <= (other.y0 + other.y1) / 2 <= self.y1
+
+
+def bounds(block):
+    return Box(block.x0, block.y0, block.x1, block.y1)
+
+
+def union(boxes):
+    return Box(min(b.x0 for b in boxes), min(b.y0 for b in boxes), max(b.x1 for b in boxes), max(b.y1 for b in boxes))
+
+
+def page_matrix(page):
+    l, b, r, t = page.get_bbox()
+    return {
+        0: pdf.PdfMatrix(1, 0, 0, -1, -l, t),
+        90: pdf.PdfMatrix(0, 1, 1, 0, -b, -l),
+        180: pdf.PdfMatrix(-1, 0, 0, 1, r, -b),
+        270: pdf.PdfMatrix(0, -1, -1, 0, t, r),
+    }[page.get_rotation()]
+
+
+def objects(page):
+    view = page_matrix(page)
+    images, paths = [], []
+    width, height = page.get_size()
+    for obj in page.get_objects(filter=[raw.FPDF_PAGEOBJ_PATH, raw.FPDF_PAGEOBJ_IMAGE]):
+        matrix = pdf.PdfMatrix()
+        parent = obj.container
+        while parent:
+            matrix = matrix.multiply(parent.get_matrix())
+            parent = parent.container
+        try:
+            rect = matrix.multiply(view).on_rect(*obj.get_bounds())
+        except pdf.PdfiumError:
+            continue
+        if not all(map(isfinite, rect)):
+            continue
+        box = Box(max(0, rect[0]), max(0, rect[1]), min(width, rect[2]), min(height, rect[3]))
+        if box.w < 0 or box.h < 0:
+            continue
+        (images if obj.type == raw.FPDF_PAGEOBJ_IMAGE else paths).append(box)
+    return images, paths
+
+
+CAPTION_RE = re.compile(
+    r"^(?:(Extended\s+Data|Supplementary)\s+)?"
+    r"(Figure|Fig\.?|Table|Scheme|Chart|图|表)\s*"
+    r"(S?\d+)\s*"
+    r"([.:|│¦—–\-]|(?=\s+[A-Z\u4e00-\u9fff(])|$)\s*",
+    re.I,
+)
+_PROSE_AFTER_FIG_RE = re.compile(
+    r"^(?:exhibits?|shows?|illustrates?|presents?|demonstrates?|compares?|summarizes?|depicts?|indicates?|lists?|reports?|reveals?|confirms?|provides?|highlights?|is|are|was|were|can|also|further|however|moreover|furthermore)\b",
+    re.I,
+)
+
+
+def _match_caption(text: str) -> dict[str, str] | None:
+    """Match a genuine Figure/Table/Scheme caption across ACS, Nature (|), Cell, Science, IEEE, arXiv & CN layouts."""
+    s = (text or "").strip()
+    m = CAPTION_RE.match(s)
+    if not m:
+        return None
+    qual = (m.group(1) or "").strip()
+    raw_kind = m.group(2).strip()
+    num = m.group(3).strip()
+    sep = (m.group(4) or "").strip()
+    rest = s[m.end() :].strip()
+
+    # A standalone label may precede the graphic.
+    if re.match(r"^\([a-z]\)\s+(?:shows?|illustrates?|presents?|is)\b", rest, re.I):
+        return None
+    if rest and len(rest) < 3 and not sep:
+        return None
+    if not sep and _PROSE_AFTER_FIG_RE.match(rest):
+        return None
+    # Reject body prose like "Fig. 2. However, ..." or "Figure 1. As shown above..."
+    if sep == "." and re.match(r"^(?:However|Moreover|Furthermore|In\s+addition|As\s+shown|Notably)\b", rest, re.I):
+        return None
+
+    low = raw_kind.lower()
+    is_table = ("table" in low) or (low == "表")
+    is_ext = "extended" in qual.lower()
+    is_supp = ("supplementary" in qual.lower()) or num.upper().startswith("S")
+
+    if is_table:
+        prefix = "table-s" if (is_supp and not num.upper().startswith("S")) else "table"
+        label_base = "Table"
+    elif is_ext:
+        prefix = "ext-fig"
+        label_base = "Extended Data Fig."
+    elif is_supp and not num.upper().startswith("S"):
+        prefix = "fig-s"
+        label_base = "Supplementary Fig."
+    elif "scheme" in low:
+        prefix = "scheme"
+        label_base = "Scheme"
+    else:
+        prefix = "fig"
+        label_base = "Figure"
+
+    fig_id = f"{prefix}-{num.lower()}"
+    return {
+        "id": fig_id,
+        "kind": "table" if is_table else "figure",
+        "label": f"{label_base} {num}",
+        "num": num,
+    }
+
+
+# Ingestion jobs run on separate server threads. PDFium is not thread-safe.
+_pdf_lock = Lock()
+
+
+@dataclass
+class Caption:
+    info: dict
+    parts: list
+
+    @property
+    def box(self):
+        return union([bounds(b) for b in self.parts])
+
+    @property
+    def text(self):
+        return " ".join(b.text for b in self.parts)
+
+    @property
+    def table(self):
+        return self.info["kind"] == "table"
+
+    @property
+    def standalone(self):
+        return not CAPTION_RE.sub("", self.text).strip()
+
+
+def caption_candidates(doc, blocks):
+    """Learn separate prefix styles for tables and figures from explicit delimiters."""
+    profiles = {"figure": Counter(), "table": Counter()}
+    hits = []
+    for i, group in enumerate(blocks):
+        candidates = [(b, _match_caption(b.text)) for b in group if CAPTION_RE.match(b.text)]
+        if not candidates:
+            continue
+        page = doc[i]
+        text = page.get_textpage()
+        view = page_matrix(page)
+        for b, info in candidates:
+            if not info:
+                continue
+            # Invert the orthogonal view transform at the first printed letter.
+            x = b.x0 + 2 - view.e
+            y = (b.lines[0]["y0"] + b.lines[0]["y1"]) / 2 - view.f
+            idx = text.get_index(view.a * x + view.b * y, view.c * x + view.d * y, 3, 3)
+            style = (
+                (round(raw.FPDFText_GetFontSize(text, idx), 1), raw.FPDFText_GetFontWeight(text, idx) >= 600)
+                if idx is not None
+                else None
+            )
+            explicit = bool(CAPTION_RE.match(b.text)[4])
+            if style and explicit:
+                profiles[info["kind"]][style] += 1
+            hits.append((i, Caption(info, [b]), style, explicit))
+        page.close()
+
+    result = [[] for _ in blocks]
+    for i, cap, style, explicit in hits:
+        profile = profiles[cap.info["kind"]]
+        if not explicit and not cap.standalone and not continued(cap):
+            modal = profile.most_common(1)
+            if style and modal and style != modal[0][0] and not style[1]:
+                continue
+            if not (style and style[1]) and re.match(r"[a-z]", CAPTION_RE.sub("", cap.text)):
+                continue
+        result[i].append(cap)
+    return result
+
+
+def continued(cap):
+    return cap.table and re.match(r"\(?cont(?:inued|’d|'d)\b", CAPTION_RE.sub("", cap.text), re.I)
+
+
+def assemble_columns(caps, blocks, width):
+    for cap in caps:
+        b = cap.parts[0]
+        if cap.table or cap.standalone or not width * 0.44 < b.x1 < width * 0.53:
+            continue
+        for other in blocks:
+            if (
+                other.x0 > b.x1
+                and other.x0 > width * 0.48
+                and abs(other.y0 - b.y0) < 4
+                and abs(other.avg_line_h - b.avg_line_h) < 1
+                and abs(other.y1 - b.y1) < 25
+                and not CAPTION_RE.match(other.text)
+            ):
+                cap.parts.append(other)
+                break
+
+
+FOOTNOTE = re.compile(r"^(?:[a-f](?:\s|[A-Z=]|$)|Notes?\b|Abbreviations|Source\b|Sn sensitivity|R Pearson|[*†‡])")
+
+
+def prose(b):
+    return len(b.text) > 100 and b.x1 - b.x0 > 115 and len(re.findall(r"[a-z]{3,}", b.text)) >= 10
+
+
+def table_regions(caps, paths, blocks, height):
+    """Rejoin per-cell borders and shaded rows before matching top and bottom rules."""
+    if not any(c.table for c in caps):
+        return []
+    rows = []
+    for line in sorted((p for p in paths if p.w > 4 and p.h <= 32), key=lambda p: (round(p.y0), p.x0)):
+        if rows and abs(rows[-1].y0 - line.y0) < 1 and rows[-1].overlap(line) >= -2:
+            rows[-1] = union([rows[-1], line])
+        else:
+            rows.append(line)
+    regions = []
+    for cap in caps:
+        if not cap.table:
+            continue
+        c = cap.box
+        first = next(
+            (r for r in rows if r.w > 80 and -1 <= r.y0 - c.y1 <= 22 and r.overlap(c) > min(c.w, r.w) * 0.5), None
+        )
+        if not first:
+            continue
+        stop = min([height * 0.96] + [o.box.y0 for o in caps if o.box.y0 > c.y1 and first.overlap(o.box) > 10])
+        data = sorted((b for b in blocks if first.overlap(b) > 0 and first.y0 <= b.y0 < stop), key=lambda b: b.y0)
+        note_end = -100  # Footnotes may be split over multiple Poppler blocks.
+        for b in data:
+            if FOOTNOTE.match(b.text) or b.y0 - note_end < 3:
+                note_end = max(note_end, b.y1)
+            elif (
+                prose(b)
+                and b.avg_line_h > 7
+                and b.x1 - b.x0 > first.w * 0.33
+                and not any(
+                    other.y0 <= b.y0 + 2
+                    and other.y1 >= b.y1 - 2
+                    and bounds(b).overlap(other) < 0
+                    and other.x1 - other.x0 < first.w * 0.25
+                    for other in data
+                )
+            ):
+                stop = b.y0
+                break
+        bands = [
+            r for r in rows if first.y0 <= r.y0 < stop - 7 and abs(r.x0 - first.x0) < 5 and abs(r.x1 - first.x1) < 5
+        ]
+        if not bands:
+            continue
+        bottom = max(r.y1 for r in bands)
+        for b in data:
+            if b.y0 >= stop or b.y0 > bottom + 12:
+                break
+            if b.y0 <= bottom + 3 or FOOTNOTE.match(b.text) or b.avg_line_h < 7 or bottom - first.y0 < 30:
+                bottom = max(bottom, b.y1)
+        if bottom - first.y0 >= 15:
+            regions.append(Box(first.x0, first.y0, first.x1, bottom))
+    return regions
+
+
+def cluster(seeds, walls, caps):
+    """Agglomerate nearby marks, keeping each adjacent caption's column separate."""
+    regions = []
+    cuts = [
+        (a.box.x1 + b.box.x0) / 2
+        for a in caps
+        for b in caps
+        if a.box.x1 < b.box.x0 and abs(a.box.y0 - b.box.y0) < 120
+    ]
+    for box in sorted(seeds, key=lambda b: -b.w * b.h):
+        i = 0
+        while i < len(regions):
+            r = regions[i]
+            i += 1
+            if r.overlap(box) < -24 or max(r.y0, box.y0) - min(r.y1, box.y1) > 32:
+                continue
+            if any(r.x1 <= x <= box.x0 or box.x1 <= x <= r.x0 for x in cuts):
+                continue
+            merged = union([r, box])
+            if any(merged.overlap(w) > 8 and merged.y0 < (w.y0 + w.y1) / 2 < merged.y1 for w in walls):
+                continue
+            if merged == r:
+                break
+            regions.pop(i - 1)
+            box = merged
+            i = 0
+        else:
+            regions.append(box)
+    return [r for r in regions if r.w >= 38 and r.h >= 25]
+
+
+def assignment(costs):
+    """Rectangular Hungarian algorithm. Each caption also has an unmatched slot."""
+    n = len(costs)
+    if not n:
+        return []
+    m = len(costs[0]) + n
+    u, v = [0] * (n + 1), [0] * (m + 1)
+    owner, prev = [0] * (m + 1), [0] * (m + 1)
+    for i in range(1, n + 1):
+        owner[0] = i
+        j = 0
+        dist = [float("inf")] * (m + 1)
+        seen = set()
+        while owner[j]:
+            seen.add(j)
+            row = owner[j]
+            delta = float("inf")
+            for k in range(1, m + 1):
+                if k in seen:
+                    continue
+                price = costs[row - 1][k - 1] if k <= m - n else 180
+                reduced = price - u[row] - v[k]
+                if reduced < dist[k]:
+                    dist[k], prev[k] = reduced, j
+                if dist[k] < delta:
+                    delta, nxt = dist[k], k
+            for k in range(m + 1):
+                if k in seen:
+                    u[owner[k]] += delta
+                    v[k] -= delta
+                else:
+                    dist[k] -= delta
+            j = nxt
+        while j:
+            owner[j] = owner[prev[j]]
+            j = prev[j]
+    result = [None] * n
+    for j in range(1, m - n + 1):
+        if owner[j]:
+            result[owner[j] - 1] = j - 1
+    return result
+
+
+def cost(cap, region, walls, ruled):
+    c = cap.box
+    above = region.y1 <= c.y0 + 2
+    if region.overlap(c) <= 0 or (not above and region.y0 < c.y1 - 2) or (ruled and not cap.table):
+        return 1000
+    lo, hi = (region.y1, c.y0) if above else (c.y1, region.y0)
+    blocked = any(lo < (w.y0 + w.y1) / 2 < hi and region.overlap(w) > 10 for w in walls)
+    return (
+        hi
+        - lo
+        + 90 * (1 - region.overlap(c) / min(region.w, c.w))
+        + 65 * (above == (cap.table or cap.standalone))
+        + 200 * blocked
+    )
+
+
+def fallback(cap, blocks, caps, width, height):
+    """Text-only whitespace heuristic for pages lacking usable drawing objects."""
+    c = cap.box
+    below = cap.table or cap.standalone
+    others = [o.box for o in caps if o != cap]
+    walls = others + [bounds(b) for b in blocks if prose(b) and not FOOTNOTE.match(b.text)]
+    narrow = (c.x1 < width * 0.53 or c.x0 > width * 0.47) and any(
+        w.overlap(c) <= 0 and -180 < w.y0 - c.y1 < 140 for w in walls
+    )
+    left = width * (0.5 if narrow and c.x0 > width * 0.47 else 0.05)
+    right = width * (0.5 if narrow and c.x1 < width * 0.53 else 0.95)
+    col = Box(left, 0, right, height)
+    if below:
+        top = c.y1 + 2
+        bottom = min([height * 0.95] + [w.y0 - 4 for w in walls if w.y0 > top and col.overlap(w) > 10])
+        if cap.table:
+            rows = sorted((b for b in blocks if top <= b.y0 < bottom and col.overlap(b) > 5), key=lambda b: b.y0)
+            end = top
+            for b in rows:
+                if b.y0 - end > 36:
+                    break
+                end = max(end, b.y1)
+            bottom = min(bottom, end + 5)
+    else:
+        bottom = c.y0 - 2
+        top = max([height * 0.055] + [w.y1 + 4 for w in walls if w.y1 < bottom and col.overlap(w) > 10])
+    return Box(left, top, right, bottom)
+
+
+MENTION = re.compile(
+    r"\b(?:(Extended\s+Data|Supplementary)\s+)?(Figures?|Figs?\.?|Table|Scheme)\s*(S?\d+)"
+    rf"((?:\s*\({panels.TOKEN}\)|{panels.TOKEN}\b)(?:\s*,\s*(?:\({panels.TOKEN}\)|{panels.TOKEN}\b))*)?",
+    re.I,
+)
+
+
+def link_mentions(slices, figures):
+    available = {f["id"]: {p["label"] for p in f.get("panels", [])} for f in figures}
+    for item in slices:
+        links, mentions = [], []
+        for match in MENTION.finditer(item["text"]):
+            qualifier, kind, number, suffix = match.groups()
+            prefix = {"table": "table", "scheme": "scheme"}.get(kind.lower(), "fig")
+            if qualifier:
+                if qualifier.lower().startswith("extended"):
+                    prefix = "ext-fig"
+                elif number.isdigit():
+                    prefix += "-s"
+            fid = f"{prefix}-{number.lower()}"
+            if fid not in available:
+                continue
+            if fid not in links:
+                links.append(fid)
+            keys = re.findall(panels.TOKEN, (suffix or "").lower())
+            mentions.append(
+                dict(text=match[0], start=match.start(), figure=fid, panels=[k for k in keys if k in available[fid]])
+            )
+        item["linked_figures"] = links
+        item["figure_mentions"] = mentions
+
+
+def locate(caps, blocks, images, paths, width, height):
+    assemble_columns(caps, blocks, width)
+    tables = table_regions(caps, paths, blocks, height)
+    prose_boxes = [bounds(b) for b in blocks if prose(b)]
+    walls = [c.box for c in caps] + tables + prose_boxes
+    separators = [p for p in paths if p.h < 5 and p.w > width * 0.72]
+    marks = [
+        p
+        for p in images + paths
+        if max(p.w, p.h) > 2
+        and p.h < height * 0.94
+        and p.y1 > height * 0.06
+        and p.y0 < height * 0.94
+        and not (p.h < 5 and p.w > width * 0.72)
+        and not any(t.contains(p) for t in tables)
+    ]
+    # Clusters made only of thin horizontal strokes are often equation fractions.
+    regions = tables + [
+        r for r in cluster(marks, walls + separators, caps) if any(m.h > 1 and r.contains(m) for m in marks)
+    ]
+    costs = [[cost(c, r, walls, r in tables) for r in regions] for c in caps]
+    chosen = assignment(costs)
+    for cap, idx in zip(caps, chosen):
+        if idx is None:
+            yield cap, fallback(cap, blocks, caps, width, height), False
+            continue
+        box = regions[idx]
+        if cap.standalone and not cap.table:
+            desc = next(
+                (
+                    b
+                    for b in blocks
+                    if box.overlap(b) > 0
+                    and 0 <= b.y0 - box.y1 < 20
+                    and len(b.text) > 12
+                    and not CAPTION_RE.match(b.text)
+                ),
+                None,
+            )
+            if desc:
+                cap.parts.append(desc)
+        if not cap.table:
+            # Include detached axis and panel labels. Avoid crossing caption or prose boundaries.
+            labels = [
+                bounds(b)
+                for b in blocks
+                if b not in cap.parts
+                and not CAPTION_RE.match(b.text)
+                and not prose(b)
+                and bounds(b).overlap(box) >= -17
+                and not any(b.y1 <= r.y1 < box.y0 and r.overlap(b) > 0 for r in separators)
+                and b.y0 <= box.y1 + 12
+                and b.y1 >= box.y0 - 16
+                and not any(other is not cap and b in other.parts for other in caps)
+                and not any(r.contains(b) for r in regions if r != box)
+            ]
+            box = union([box] + labels)
+        above = box.y0 < cap.parts[0].y0
+        top = max(0, box.y0 - 3, cap.parts[0].y1 + 1 if not above else 0)
+        bottom = min(height, box.y1 + 3, cap.parts[0].y0 - 1 if above else height)
+        if len(cap.parts) > 1 and not above:
+            bottom = min(bottom, cap.parts[-1].y0 - 1)
+        yield cap, Box(max(0, box.x0 - 3), top, min(width, box.x1 + 3), bottom), True
+    for i, r in enumerate(regions):
+        if i not in chosen:
+            yield None, r, False
+
+
+def clip(page, box, path):
+    w, h = page.get_size()
+    bitmap = page.render(scale=300 / 72, crop=(box.x0, max(0, h - box.y1), max(0, w - box.x1), box.y0))
+    try:
+        bitmap.to_pil().save(path, dpi=(300, 300))
+    finally:
+        bitmap.close()
+
+
+def extract_figures(path, pages, raw_blocks, directory):
+    """Return manifest entries, exclusion boxes for slicing, and review notices."""
+    figures, issues, excluded = [], [], {}
+    directory.mkdir(parents=True, exist_ok=True)
+    blocks = [[] for _ in pages]
+    for b in raw_blocks:
+        if (
+            b.x0 < 0.94 * b.page_w
+            and b.y0 > 0.03 * b.page_h
+            and b.y1 < 0.97 * b.page_h
+            and "Downloaded from" not in b.text
+        ):
+            blocks[b.page - 1].append(b)
+    for group in blocks:
+        group.sort(key=lambda b: (b.y0, b.x0))
+    seen = set()
+    with _pdf_lock, pdf.PdfDocument(path) as doc:
+        captions = caption_candidates(doc, blocks)
+        for i, (caps, group) in enumerate(zip(captions, blocks)):
+            page = doc[i]
+            images, paths = objects(page)
+            width, height = page.get_size()
+            p = i + 1
+            excluded[p] = []
+            for cap, box, matched in locate(caps, group, images, paths, width, height):
+                if cap is None:
+                    if box.y1 < height * 0.12 or box.y0 > height * 0.9:
+                        continue
+                    # Publication metadata boxes are not uncited figures.
+                    if p == 1 and any(
+                        box.contains(b) and re.match(r"^(?:Check for updates|Received:|Accepted:|ABSTRACT:)", b.text)
+                        for b in group
+                    ):
+                        continue
+                    issues.append(dict(type="unmatched_region", page=p, bbox=list(box)))
+                    continue
+                fid = cap.info["id"]
+                duplicate = fid in seen and not continued(cap)
+                invalid = box.h < 6 or box.w < 6
+                if not matched or duplicate or invalid:
+                    issues.append(dict(type="unmatched_caption", page=p, label=cap.info["label"], caption=cap.text))
+                if invalid or duplicate:
+                    continue
+                extra = {}
+                if fid in seen:
+                    extra["continued_from"] = fid
+                    fid += f"-continued-{p}"
+                seen.add(fid)
+                filename = fid + ".png"
+                clip(page, box, directory / filename)
+                inner = [b for b in group if b not in cap.parts and box.contains(b)]
+                excluded[p].extend([box] + [bounds(b) for b in cap.parts])
+                children = []
+                if not cap.table:
+                    for key, rect, description in panels.detect(directory / filename, box, inner, images, cap.text):
+                        name = f"{fid}-{key}.png"
+                        clip(page, rect, directory / name)
+                        children.append(
+                            dict(label=key, bbox=list(rect), image="assets/figures/" + name, description=description)
+                        )
+                figures.append(
+                    dict(
+                        id=fid,
+                        label=cap.info["label"],
+                        kind=cap.info["kind"],
+                        page=p,
+                        caption=cap.text,
+                        bbox=list(box),
+                        image="assets/figures/" + filename,
+                        inner_text=" ".join(b.text for b in inner),
+                        panels=children,
+                        **extra,
+                    )
+                )
+            page.close()
+    for prefix, label in (("fig", "Figure"), ("table", "Table")):
+        numbers = {int(f.split("-")[1]) for f in seen if re.fullmatch(prefix + r"-\d{1,4}", f)}
+        for num in range(1, max(numbers, default=0)):
+            if num not in numbers:
+                issues.append(dict(type="missing_number", label=f"{label} {num}"))
+    return figures, excluded, issues

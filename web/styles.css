@@ -1998,7 +1998,7 @@ body.hide-beginner .beginner-only {
   line-height: 1.65;
 }
 
-.fig-caption-details .cap-en {
+.fig-reading-body .cap-en {
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px dashed var(--border);
@@ -4958,4 +4958,46 @@ textarea:focus {
   font-size: 13px;
   line-height: 1.55;
   color: var(--text-secondary);
+}
+
+.figure-notice:not(:empty) {
+  margin-bottom: 12px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.figure-mention {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.figure-plate {
+  display: inline-block;
+  position: relative;
+  max-width: 100%;
+  vertical-align: top;
+}
+
+.figure-plate img {
+  display: block;
+}
+
+.panel-highlight {
+  position: absolute;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 3px var(--primary);
+  background: rgba(36, 137, 117, .08);
+}
+
+.panel-description:not(:empty) {
+  padding: 10px 14px;
+  border-left: 3px solid var(--primary);
+  background: var(--bg);
+  font-size: 14px;
 }

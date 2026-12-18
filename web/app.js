@@ -734,6 +734,41 @@ function renderSliceFilters() {
     .join("");
 }
 
+function renderMentions(slice) {
+  if (!slice.figure_mentions?.length) return esc(slice.text);
+  // Manifest offsets count Unicode code points, including supplementary characters.
+  const chars = Array.from(slice.text);
+  let html = "";
+  let cursor = 0;
+  for (const mention of slice.figure_mentions) {
+    html += esc(chars.slice(cursor, mention.start).join(""));
+    html += `<button class="figure-mention" data-jump-figure="${esc(mention.figure)}" data-panels="${esc(mention.panels.join(","))}">${esc(mention.text)}</button>`;
+    cursor = mention.start + Array.from(mention.text).length;
+  }
+  return html + esc(chars.slice(cursor).join(""));
+}
+
+function highlightPanels(card, fig, labels) {
+  const stage = card.querySelector(".figure-plate");
+  const description = card.querySelector(".panel-description");
+  stage.querySelectorAll(".panel-highlight").forEach((el) => el.remove());
+  description.replaceChildren();
+  const [x, y, right, bottom] = fig.bbox;
+  for (const panel of fig.panels.filter((p) => labels.includes(p.label))) {
+    const [x0, y0, x1, y1] = panel.bbox;
+    const mark = document.createElement("span");
+    mark.className = "panel-highlight";
+    mark.style.left = (100 * (x0 - x)) / (right - x) + "%";
+    mark.style.top = (100 * (y0 - y)) / (bottom - y) + "%";
+    mark.style.width = (100 * (x1 - x0)) / (right - x) + "%";
+    mark.style.height = (100 * (y1 - y0)) / (bottom - y) + "%";
+    stage.append(mark);
+    const detail = document.createElement("div");
+    detail.textContent = `(${panel.label}) ${panel.description}`;
+    description.append(detail);
+  }
+}
+
 function renderFigureReadingCard(fig, note) {
   const subpanels = note.subpanels || [];
   const relSlices = note.related_slices || [];
@@ -751,14 +786,19 @@ function renderFigureReadingCard(fig, note) {
       </div>
       <div class="fig-reading-body">
         <div class="fig-reading-img-stage">
-          <img loading="lazy" src="${assetUrl(fig.image)}" alt="${esc(fig.label)}" class="zoomable" data-caption="${esc(fig.label + " (P" + fig.page + "): " + fig.caption)}" />
+          <div class="figure-plate">
+            <img loading="lazy" src="${assetUrl(fig.image)}" alt="${esc(fig.label)}" class="zoomable" data-caption="${esc(fig.label + " (P" + fig.page + "): " + fig.caption)}" />
+          </div>
         </div>
+        <div class="panel-description" aria-live="polite"></div>
+        <div class="cap-en">${esc(fig.caption)}</div>
 
         <div class="fig-reading-grid">
-          <div class="fig-info-box summary-box">
+          ${note.plain_summary && !fig.caption.startsWith(note.plain_summary)
+            ? `<div class="fig-info-box summary-box">
             <span class="block-label" style="color:var(--primary)">一句话看懂这张图</span>
-            <div>${esc(note.plain_summary || fig.caption.slice(0, 200))}</div>
-          </div>
+            <div>${esc(note.plain_summary)}</div>
+          </div>` : ""}
           ${
             note.how_to_read
               ? `<div class="fig-info-box guide-box beginner-only">
@@ -798,11 +838,10 @@ function renderFigureReadingCard(fig, note) {
             : ""
         }
 
-        <details class="fig-caption-details">
-          <summary>展开完整图注（英中对照）</summary>
-          ${note.caption_zh ? `<div class="cap-zh"><strong>中文图注：</strong>${esc(note.caption_zh)}</div>` : ""}
-          <div class="cap-en"><strong>Original Caption:</strong> ${esc(fig.caption)}</div>
-        </details>
+        ${note.caption_zh && !fig.caption.startsWith(note.caption_zh)
+          ? `<details class="fig-caption-details"><summary>展开中文图注</summary>
+               <div class="cap-zh">${esc(note.caption_zh)}</div>
+             </details>` : ""}
       </div>
     </article>
   `;
@@ -817,14 +856,24 @@ function renderSlices() {
   const figNotes = a.figure_notes || {};
   const q = state.sliceQuery.trim().toLowerCase();
 
+  const issues = m.figure_issues || [];
+  $("#figureNotice").textContent = issues.length
+    ? "图表核对 · " + issues.map((i) => {
+        if (i.type === "missing_number") return `缺少 ${i.label}`;
+        if (i.type === "unmatched_caption") return `P${i.page} ${i.label} 未匹配图像`;
+        return `P${i.page} 未匹配图注`;
+      }).filter((v, i, all) => all.indexOf(v) === i).join(" · ")
+    : "";
+
+  const matchedFigs = figures.filter((f) => {
+    if (!q) return true;
+    const n = figNotes[f.id] || {};
+    return [f.id, f.label, f.caption, f.inner_text, n.title_zh, n.plain_summary, n.context_connection]
+      .join(" ").toLowerCase().includes(q);
+  });
+
   // Mode: Only Figures
   if (state.sectionFilter === "figures") {
-    const matchedFigs = figures.filter((f) => {
-      if (!q) return true;
-      const n = figNotes[f.id] || {};
-      const hay = `${f.id} ${f.label} ${f.caption} ${n.title_zh || ""} ${n.plain_summary || ""} ${n.context_connection || ""}`.toLowerCase();
-      return hay.includes(q);
-    });
     $("#slicesList").innerHTML = matchedFigs.length
       ? matchedFigs.map((f) => renderFigureReadingCard(f, figNotes[f.id] || {})).join("")
       : `<div class="dim-card"><p>没有匹配当前搜索关键词的图表。</p></div>`;
@@ -859,7 +908,10 @@ function renderSlices() {
     return hay.includes(q);
   });
 
-  if (!filtered.length) {
+  const extraFigures = state.sectionFilter === "all"
+    ? matchedFigs.filter((f) => q || !placedFigIds.has(f.id))
+    : [];
+  if (!filtered.length && !extraFigures.length) {
     $("#slicesList").innerHTML = `<div class="dim-card"><p>没有匹配当前筛选条件的原文切片。</p></div>`;
     return;
   }
@@ -933,7 +985,7 @@ function renderSlices() {
                 showEn
                   ? `<div class="slice-raw-text">
                       <span class="lang-tag en">EN 英文原文</span>
-                      <div>${esc(s.text)}</div>
+                      <div>${renderMentions(s)}</div>
                     </div>`
                   : ""
               }
@@ -983,6 +1035,7 @@ function renderSlices() {
     }
   }
 
+  for (const f of extraFigures) chunks.push(renderFigureReadingCard(f, figNotes[f.id] || {}));
   $("#slicesList").innerHTML = chunks.join("");
 }
 
@@ -1354,7 +1407,7 @@ function jumpToSlice(sliceId, fromMindmap = false) {
   });
 }
 
-function jumpToFigure(figId, fromMindmap = false) {
+function jumpToFigure(figId, fromMindmap = false, labels = "") {
   closeDrawer();
   exitMindMapFullscreen();
   state.sectionFilter = "all";
@@ -1377,7 +1430,17 @@ function jumpToFigure(figId, fromMindmap = false) {
       renderSlices();
       el = document.getElementById(`figcard-${figId}`);
     }
-    scrollAndFlash(el);
+    const fig = state.bundle.manifest.figures.find((f) => f.id === figId);
+    if (el && labels && fig?.panels?.length) {
+      highlightPanels(el, fig, labels.split(","));
+      const plate = el.querySelector(".figure-plate");
+      const toolbar = $(".slices-toolbar");
+      const inset = getComputedStyle(toolbar).position === "sticky" ? toolbar.offsetHeight : 0;
+      plate.style.scrollMarginTop = `calc(var(--topbar-h, 56px) + ${inset + 24}px)`;
+      scrollAndFlash(plate);
+    } else {
+      scrollAndFlash(el);
+    }
   };
   requestAnimationFrame(() => {
     go();
@@ -1577,7 +1640,7 @@ function bindEvents() {
     }
     const figJump = e.target.closest("[data-jump-figure]");
     if (figJump) {
-      jumpToFigure(figJump.dataset.jumpFigure, figJump.dataset.fromMindmap === "1");
+      jumpToFigure(figJump.dataset.jumpFigure, figJump.dataset.fromMindmap === "1", figJump.dataset.panels);
       return;
     }
     const sliceJump = e.target.closest("[data-jump-slice]");

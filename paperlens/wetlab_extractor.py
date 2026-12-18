@@ -358,7 +358,7 @@ def _build_deterministic_handbook(
             sids.append(sid)
             s = slices_by_id.get(sid, {})
             note = slice_notes.get(sid, {})
-            for fid in s.get("cited_figures") or []:
+            for fid in s.get("linked_figures") or s.get("cited_figures") or []:
                 if fid not in figs:
                     figs.append(fid)
             action = note.get("translation_zh") or note.get("role") or c.get("excerpt") or ""
